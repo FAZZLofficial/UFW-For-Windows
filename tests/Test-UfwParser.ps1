@@ -1,4 +1,4 @@
-# Offline unit tests for the ufw parser (no firewall changes are made).
+﻿# Offline unit tests for the ufw parser (no firewall changes are made).
 # Run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-UfwParser.ps1
 $env:UFW_SKIP_MAIN = '1'
 . (Join-Path (Split-Path -Parent $PSScriptRoot) 'ufw.ps1')
@@ -123,6 +123,25 @@ function Get-NetFirewallProfile { @([pscustomobject]@{ Enabled = 'True'; Default
 function Get-NetFirewallRule { @() }
 $statusRc = Invoke-UfwMain @('status')
 Check 'status without arguments returns 0' ($statusRc -eq 0) "rc=$statusRc"
+
+# 19. regression: "ufw delete <port>" outside the rule number range deletes by port.
+function Get-NetFirewallRule { @() }
+function Get-UfwRuleEntries {
+    @(
+        [pscustomobject]@{ Name = 'UFW-00001-a'; Rule = $null; Key = 'k1'; Shape = [pscustomobject]@{ Verb = 'allow'; Action = 'Allow'; Direction = 'Inbound'; Protocol = 'TCP'; FromAddr = @(); FromPort = @(); ToAddr = @(); ToPort = @('40405'); Interface = ''; Program = ''; Comment = '' } },
+        [pscustomobject]@{ Name = 'UFW-00002-b'; Rule = $null; Key = 'k2'; Shape = [pscustomobject]@{ Verb = 'allow'; Action = 'Allow'; Direction = 'Inbound'; Protocol = 'TCP'; FromAddr = @(); FromPort = @(); ToAddr = @(); ToPort = @('22'); Interface = ''; Program = ''; Comment = '' } }
+    )
+}
+$script:DryRun = $true
+$script:Force = $true
+$delPort = Invoke-UfwDelete @('40405')
+Check 'delete by port outside range returns 0' ($delPort -eq 0) "rc=$delPort"
+$delMissing = Invoke-UfwDelete @('5000')
+Check 'delete by unused port returns 1' ($delMissing -eq 1) "rc=$delMissing"
+$delIndex = Invoke-UfwDelete @('2')
+Check 'delete by rule number still works' ($delIndex -eq 0) "rc=$delIndex"
+$script:DryRun = $false
+$script:Force = $false
 
 Write-Host ""
 Write-Host "Passed: $pass  Failed: $fail" -ForegroundColor Cyan

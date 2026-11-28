@@ -26,7 +26,7 @@ A native command line that emulates Linux **UFW (Uncomplicated Firewall)** on Wi
 ## 🚀 Installation
 
 ### 1. Setup installer (recommended)
-1. Download `UFW-Windows-Setup-v1.1.1.exe` from [GitHub Releases](https://github.com/FAZZLofficial/UFW-For-Windows/releases).
+1. Download `UFW-Windows-Setup-v1.1.2.exe` from [GitHub Releases](https://github.com/FAZZLofficial/UFW-For-Windows/releases).
 2. Run it. On the install-mode prompt choose:
    - **Install for all users** – needs administrator rights, installs to `C:\Program Files\UFW-Windows`, usable by everyone who can elevate.
    - **Install only for me** – installs to `%LOCALAPPDATA%\Programs\UFW-Windows`, usable only by your Windows account.
@@ -43,10 +43,10 @@ Run the newer setup file. It upgrades the existing installation in place, keeps 
 ### 4. Unattended / silent installation (SysAdmins & automation)
 ```cmd
 :: all users (run from an elevated prompt)
-UFW-Windows-Setup-v1.1.1.exe /VERYSILENT /NORESTART /ALLUSERS
+UFW-Windows-Setup-v1.1.2.exe /VERYSILENT /NORESTART /ALLUSERS
 
 :: only for the current user (no elevation needed)
-UFW-Windows-Setup-v1.1.1.exe /VERYSILENT /NORESTART /CURRENTUSER
+UFW-Windows-Setup-v1.1.2.exe /VERYSILENT /NORESTART /CURRENTUSER
 ```
 Silent uninstall that also removes the UFW rules:
 ```cmd

@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 <#
-    UFW for Windows Server v1.1.1
+    UFW for Windows Server v1.1.2
     Linux UFW compatible command line front end for Windows Defender Firewall.
     Copyright (c) 2026 FAZZL - GPLv3 (see LICENSE)
 
@@ -10,7 +10,7 @@
 
 $ErrorActionPreference = 'Stop'
 
-$script:UfwVersion   = '1.1.1'
+$script:UfwVersion   = '1.1.2'
 $script:AppRoot      = Split-Path -Parent $MyInvocation.MyCommand.Path
 $script:DryRun      = $false
 $script:Force       = $false
@@ -689,10 +689,24 @@ function Invoke-UfwDelete([string[]]$Arguments) {
     $entries = @(Get-UfwRuleEntries)
 
     if ($Arguments[0] -match '^\d+$') {
-        $n = [int]$Arguments[0]
+        $n = [long]$Arguments[0]
+        # A number within the rule list range is a rule number (Linux ufw behaviour).
+        # Any other number that is a valid port deletes the rules for that destination port.
+        if ($n -ge 1 -and $n -le 65535 -and ($n -gt $entries.Count)) {
+            $portText = [string]$n
+            $portTargets = @($entries | Where-Object { @($_.Shape.ToPort) -contains $portText })
+            if ($portTargets.Count -eq 0) {
+                Write-Host 'Could not delete non-existent rule.' -ForegroundColor DarkYellow
+                return 1
+            }
+            if (-not (Confirm-UfwAction "Deleting $($portTargets.Count) rule(s) for port $portText.")) { Write-Host 'Aborted.' -ForegroundColor DarkGray; return 0 }
+            foreach ($t in $portTargets) { Remove-UfwEntry $t }
+            Write-UfwAudit "delete $portText" 'OK'
+            return 0
+        }
         if ($entries.Count -eq 0) { throw 'No UFW rules found.' }
-        if ($n -lt 1 -or $n -gt $entries.Count) { throw "Invalid rule number $n. Valid range is 1 to $($entries.Count)." }
-        $target = $entries[$n - 1]
+        if ($n -lt 1 -or $n -gt $entries.Count) { throw "Invalid rule number $n. Valid range is 1 to $($entries.Count) (or a port 1-65535)." }
+        $target = $entries[[int]$n - 1]
         if (-not (Confirm-UfwAction "Deleting: $(Format-UfwShapeText $target.Shape)")) { Write-Host 'Aborted.' -ForegroundColor DarkGray; return 0 }
         Remove-UfwEntry $target
         Write-UfwAudit "delete $n" 'OK'
