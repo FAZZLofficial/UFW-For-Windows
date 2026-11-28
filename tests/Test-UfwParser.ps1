@@ -117,6 +117,13 @@ $out = Invoke-UfwRuleAdd 'allow' @('80/tcp')
 Check 'dry-run add returns 0' ($out -eq 0)
 $script:DryRun = $false
 
+# 18. regression (1.1.0 bug): "ufw status" without arguments must not fail.
+# Mock the firewall cmdlets so the test runs without a firewall or admin rights.
+function Get-NetFirewallProfile { @([pscustomobject]@{ Enabled = 'True'; DefaultInboundAction = 'Block'; DefaultOutboundAction = 'NotConfigured'; LogBlocked = 'False'; LogAllowed = 'False'; LogMaxSizeKilobytes = 4096 }) }
+function Get-NetFirewallRule { @() }
+$statusRc = Invoke-UfwMain @('status')
+Check 'status without arguments returns 0' ($statusRc -eq 0) "rc=$statusRc"
+
 Write-Host ""
 Write-Host "Passed: $pass  Failed: $fail" -ForegroundColor Cyan
 

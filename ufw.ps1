@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 <#
-    UFW for Windows Server v1.1.0
+    UFW for Windows Server v1.1.1
     Linux UFW compatible command line front end for Windows Defender Firewall.
     Copyright (c) 2026 FAZZL - GPLv3 (see LICENSE)
 
@@ -10,7 +10,7 @@
 
 $ErrorActionPreference = 'Stop'
 
-$script:UfwVersion   = '1.1.0'
+$script:UfwVersion   = '1.1.1'
 $script:AppRoot      = Split-Path -Parent $MyInvocation.MyCommand.Path
 $script:DryRun      = $false
 $script:Force       = $false
@@ -1031,7 +1031,7 @@ function Invoke-UfwCommand([string]$Command, [string[]]$Arguments) {
         'delete'  { Assert-UfwAccess -Write; return (Invoke-UfwDelete $Arguments) }
         'status'  {
             Assert-UfwAccess
-            $opts = @($Arguments | ForEach-Object { $_.ToLowerInvariant() })
+            $opts = @($Arguments | Where-Object { $_ } | ForEach-Object { ([string]$_).ToLowerInvariant() })
             Show-UfwStatus $opts
             return 0
         }

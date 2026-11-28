@@ -1,9 +1,9 @@
 ; UFW for Windows Server - Inno Setup script
-; Version 1.1.0
+; Version 1.1.1
 ; Build with build.cmd (requires Inno Setup 6) or ISCC.exe installer.iss
 
 #define MyAppName "UFW for Windows Server"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.1.1"
 #define MyAppPublisher "FAZZL"
 #define MyAppURL "https://github.com/FAZZLofficial/UFW-For-Windows"
 #define MyAppExeName "ufw.cmd"
