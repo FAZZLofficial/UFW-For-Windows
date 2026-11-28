@@ -1,4 +1,4 @@
-﻿name: Build & Release UFW Installer
+name: Build & Release UFW Installer
 
 on:
   push:
@@ -16,6 +16,23 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Check PowerShell script syntax
+        shell: powershell
+        run: |
+          $errors = $null
+          $tokens = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD\ufw.ps1", [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Host "::error::$($_.Message) (line $($_.Extent.StartLineNumber))" }
+            exit 1
+          }
+
+      - name: Run parser unit tests
+        shell: powershell
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\Test-UfwParser.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Install Inno Setup
         run: |
