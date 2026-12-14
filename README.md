@@ -17,8 +17,6 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-> Features marked **1.2** are part of version 1.2.0, which is not released yet.
-
 ## Quick start
 
 Windows Defender Firewall is normally already on and blocks incoming connections, so usually you only open what you need. Open PowerShell **as Administrator**:

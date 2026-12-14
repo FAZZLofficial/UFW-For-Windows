@@ -2,7 +2,7 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
-## [1.2.0] - unreleased
+## [1.2.0] - 2026-12-14
 
 ### Added
 - `ufw update` and `ufw update --check` with a daily background check that can be turned off.
