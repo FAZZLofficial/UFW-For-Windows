@@ -17,11 +17,13 @@ jobs:
       matrix:
         shell: [powershell, pwsh]
     name: Tests (${{ matrix.shell }})
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
     steps:
       - uses: actions/checkout@v7
 
       - name: Syntax check
-        shell: ${{ matrix.shell }}
         run: |
           $failed = $false
           foreach ($file in Get-ChildItem -Recurse -Filter *.ps1) {
@@ -32,7 +34,6 @@ jobs:
           if ($failed) { exit 1 }
 
       - name: Unit tests
-        shell: ${{ matrix.shell }}
         run: |
           ./tests/Test-UfwParser.ps1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
