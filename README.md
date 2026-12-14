@@ -44,7 +44,7 @@ UFW for Windows has no user accounts or roles of its own. What you may do is dec
 | `status`, `show`, `version`, `help`, `config`, `completion`, `update --check`, anything with `--dry-run` | no |
 | `backup` | no, if you can write to the target folder |
 | `allow`, `deny`, `reject`, `delete`, `default`, `logging`, `enable`, `disable`, `reload`, `reset`, `restore` | **yes** |
-| `update` (installing) | installation for all users: Windows asks for it |
+| `update` (installing) | **yes** for an installation for all users |
 
 - **Install for all users on servers.** The program files are then in `Program Files`, where only administrators can change them. An "only for me" installation is in your user profile: any program running under your account could alter it, and you run it as administrator to change rules.
 - The "only this account" check of a per-user installation is a convenience, not a security boundary.

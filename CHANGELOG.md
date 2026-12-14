@@ -22,7 +22,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 ### Fixed
 - Rules with an IPv4 subnet were not recognised again (Windows stores a dotted mask), so they could be added twice or not deleted by definition.
 - Uninstall message boxes could block a silent uninstall.
-- The log folder in `ProgramData` could be owned and altered by a non-administrator. It is now restricted to administrators.
+- The log folder in `ProgramData` could be owned and altered by a non-administrator. It is now restricted to administrators; an existing folder with other permissions is renamed to `UFW-Windows.untrusted-*` and created anew.
 
 ## [1.1.2]
 

@@ -56,6 +56,22 @@ function Save-UfwDownload([string]$Uri, [string]$Path) {
     Invoke-WebRequest -Uri $Uri -OutFile $Path -TimeoutSec 300 -UseBasicParsing -Headers @{ 'User-Agent' = 'UFW-for-Windows' }
 }
 
+function Get-UfwDownloadText([string]$Uri) {
+    Enable-UfwTls
+    $ProgressPreference = 'SilentlyContinue'
+    $content = (Invoke-WebRequest -Uri $Uri -TimeoutSec 60 -UseBasicParsing -Headers @{ 'User-Agent' = 'UFW-for-Windows' }).Content
+    if ($content -is [byte[]]) { return [System.Text.Encoding]::UTF8.GetString($content) }
+    return [string]$content
+}
+
+function New-UfwWorkDir {
+    $base = [System.IO.Path]::GetTempPath()
+    if (Test-UfwAdmin) { $base = Initialize-UfwSharedDir }
+    $work = Join-Path $base ('ufw-update-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $work | Out-Null
+    return $work
+}
+
 function Test-UfwReleaseUrl([string]$Url, [string]$Kind) {
     $prefix = "$($script:RepoUrl)/releases/$Kind/"
     return ($Url.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) -and $Url -notmatch '\.\.|\s|"')
@@ -201,20 +217,19 @@ function Invoke-UfwInstallerUpdate($Release) {
     $publisher = Get-UfwExpectedPublisher
 
     if ($script:DryRun) { Write-UfwLine (Get-UfwText 'update.dryRun' $name) 'warn'; return 0 }
+    if ($script:InstallInfo.InstallMode -ne 'CurrentUser' -and -not (Test-UfwAdmin)) { throw (New-UfwError 'err.adminRequired') }
     if (-not $publisher -and [Console]::IsInputRedirected) { throw (New-UfwError 'err.unsignedUnattended' $Release.Url) }
 
-    $work = Join-Path ([System.IO.Path]::GetTempPath()) ('ufw-update-' + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $work | Out-Null
+    $work = New-UfwWorkDir
     $lock = $null
     try {
         $setupPath = Join-Path $work $name
-        $sumsPath = Join-Path $work 'SHA256SUMS.txt'
         Write-UfwLine (Get-UfwText 'update.downloading' $version) 'muted'
-        Save-UfwDownload ([string]$sums.browser_download_url) $sumsPath
+        $sumsText = Get-UfwDownloadText ([string]$sums.browser_download_url)
         Save-UfwDownload ([string]$setup.browser_download_url) $setupPath
 
         $lock = [System.IO.File]::Open($setupPath, 'Open', 'Read', 'Read')
-        $hash = Get-UfwChecksum (Get-Content -LiteralPath $sumsPath -Raw) $name
+        $hash = Get-UfwChecksum $sumsText $name
         $signer = Test-UfwInstallerFile -Path $setupPath -ExpectedHash $hash -ApiDigest ([string]$setup.digest) -ExpectedPublisher $publisher -Version $version
 
         if ($signer) { Write-UfwLine (Get-UfwText 'update.verifiedSigned' $signer) 'ok' }

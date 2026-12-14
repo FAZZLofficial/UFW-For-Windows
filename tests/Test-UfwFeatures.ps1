@@ -138,10 +138,16 @@ Check 'unsigned file is refused when a publisher is required' ($signatureResult 
 
 $script:Started = 0
 function Start-Process { $script:Started++; return [pscustomobject]@{ ExitCode = 0 } }
-function Save-UfwDownload([string]$Uri, [string]$Path) {
-    if ($Path -like '*SHA256SUMS.txt') { Set-Content -LiteralPath $Path -Value "$('0' * 64)  UFW-Windows-Setup-v9.0.0.exe" }
-    else { Set-Content -LiteralPath $Path -Value 'tampered' }
-}
+function Save-UfwDownload([string]$Uri, [string]$Path) { Set-Content -LiteralPath $Path -Value 'tampered' }
+function Get-UfwDownloadText([string]$Uri) { return "$('0' * 64)  UFW-Windows-Setup-v9.0.0.exe" }
+function Test-UfwAdmin { return $false }
+$script:InstallInfo = [pscustomobject]@{ InstallMode = 'AllUsers'; OwnerSid = ''; OwnerName = ''; InstallSource = 'setup' }
+$script:UpdatePublisher = 'Someone'
+Check 'all-users update needs an administrator' ((Get-ErrorCode { Invoke-UfwInstallerUpdate ([pscustomobject]@{ Version = '9.0.0'; Url = 'u'; Assets = @(
+    [pscustomobject]@{ name = 'UFW-Windows-Setup-v9.0.0.exe'; browser_download_url = 'https://github.com/FAZZLofficial/UFW-For-Windows/releases/download/v9.0.0/a' },
+    [pscustomobject]@{ name = 'SHA256SUMS.txt'; browser_download_url = 'https://github.com/FAZZLofficial/UFW-For-Windows/releases/download/v9.0.0/b' }) }) }) -eq 'adminRequired')
+function Test-UfwAdmin { return $true }
+function Initialize-UfwSharedDir { return $work }
 $base = 'https://github.com/FAZZLofficial/UFW-For-Windows/releases/download/v9.0.0'
 $release = [pscustomobject]@{ Version = '9.0.0'; Url = 'u'; Assets = @(
     [pscustomobject]@{ name = 'UFW-Windows-Setup-v9.0.0.exe'; browser_download_url = "$base/UFW-Windows-Setup-v9.0.0.exe" },
@@ -203,6 +209,25 @@ Write-UfwAudit 'allow 80' 'FAILED'
 Check 'non-admin never creates the shared state folder' (-not (Test-Path (Get-UfwStateDir)))
 Check 'non-admin backup without a path is refused' ((Invoke-Captured @('backup')).Code -eq 1 -and -not (Test-Path (Get-UfwStateDir)))
 $env:ProgramData = $realProgramData
+
+$rules = '(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
+function Test-Sddl([string]$Sddl) { return (Test-UfwTrustedSecurity (New-UfwDirectorySecurity $Sddl)) }
+Check 'administrator-only folder is trusted' (Test-Sddl "O:BAD:P$rules")
+Check 'folder owned by a user is rejected' (-not (Test-Sddl "O:BUD:P$rules"))
+Check 'inheriting folder is rejected' (-not (Test-Sddl "O:BAD:$rules"))
+Check 'extra write access is rejected' (-not (Test-Sddl "O:BAD:P$rules(A;OICI;FA;;;WD)"))
+Check 'generic write access is rejected' (-not (Test-Sddl "O:BAD:P$rules(A;OICIIO;GW;;;AU)"))
+$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$made = Join-Path $work 'acl-test'
+New-UfwDirectory $made (New-UfwDirectorySecurity "D:P(A;OICI;FA;;;$me)")
+Check 'folder is created together with its permissions' ((Get-Acl -LiteralPath $made).AreAccessRulesProtected)
+
+$launch = Join-Path $work 'launch.exe'
+Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\whoami.exe') -Destination $launch
+$held = [System.IO.File]::Open($launch, 'Open', 'Read', 'Read')
+$launched = Microsoft.PowerShell.Management\Start-Process -FilePath $launch -WindowStyle Hidden -Wait -PassThru
+$held.Dispose()
+Check 'a locked download can still be started' ($launched.ExitCode -eq 0)
 function Get-UfwStateDir { return (Join-Path $env:UFW_CONFIG_DIR 'state') }
 
 $profileFile = Join-Path $work 'profile.ps1'

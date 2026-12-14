@@ -9,7 +9,19 @@ $env:UFW_NO_UPDATE_CHECK = '1'
 
 $state = Join-Path $env:ProgramData 'UFW-Windows'
 New-Item -ItemType Directory -Path $state -Force | Out-Null
-& icacls.exe $state /grant '*S-1-5-32-545:(OI)(CI)M' /Q | Out-Null
+& icacls.exe $state /grant '*S-1-5-32-545:(OI)(CI)M' '*S-1-1-0:(OI)(CI)F' /Q | Out-Null
+
+function Assert-ProtectedState {
+    $sid = [System.Security.Principal.SecurityIdentifier]
+    $acl = Get-Acl -LiteralPath $state
+    $admins = 'S-1-5-18', 'S-1-5-32-544'
+    $loose = @($acl.GetAccessRules($true, $true, $sid) | Where-Object {
+        $_.IdentityReference.Value -notin $admins -and (([int]$_.FileSystemRights) -band (-bnot 0x1200A9)) })
+    if ($acl.GetOwner($sid).Value -notin $admins -or -not $acl.AreAccessRulesProtected -or $loose.Count) {
+        throw 'State folder is not protected.'
+    }
+}
+$marker = Join-Path $state 'marker.txt'
 
 foreach ($mode in @('/CURRENTUSER', '/ALLUSERS')) {
     $target = Join-Path $env:RUNNER_TEMP ("ufw" + $mode.TrimStart('/'))
@@ -21,14 +33,18 @@ foreach ($mode in @('/CURRENTUSER', '/ALLUSERS')) {
         $out = & "$target\ufw.cmd" --json version | ConvertFrom-Json
         $expected = if ($source) { 'winget' } else { 'setup' }
         if ($out.data.version -ne $version -or $out.data.installSource -ne $expected) { throw "Unexpected version output: $($out | ConvertTo-Json -Depth 5)" }
+        if ($mode -eq '/ALLUSERS' -and $source) { Assert-ProtectedState; Set-Content -LiteralPath $marker -Value 'kept' }
     }
     if ([Environment]::GetEnvironmentVariable('Path', $scope) -notlike "*$target*") { throw "$scope PATH not updated." }
 
     if ($mode -eq '/ALLUSERS') {
-        $acl = Get-Acl -LiteralPath $state
-        $writable = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object {
-            $_.IdentityReference.Value -eq 'S-1-5-32-545' -and ($_.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::WriteData) })
-        if (-not $acl.AreAccessRulesProtected -or $writable.Count) { throw 'State folder is still writable by users.' }
+        Assert-ProtectedState
+        if (-not (Test-Path -LiteralPath $marker)) { throw 'The upgrade replaced a trusted state folder.' }
+        & icacls.exe $state /grant '*S-1-1-0:(OI)(CI)F' /Q | Out-Null
+        & pwsh -NoProfile -ExecutionPolicy Bypass -File "$target\ufw.ps1" __secure-state
+        if ($LASTEXITCODE -ne 0) { throw 'Securing the state folder failed under PowerShell 7.' }
+        Assert-ProtectedState
+        if (-not (Get-Item -Path "$state.untrusted-*")) { throw 'The untrusted folder was not moved aside.' }
         Write-Host 'PASS state folder is protected'
     }
 

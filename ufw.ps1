@@ -144,32 +144,59 @@ function Get-UfwStateDir {
     return (Join-Path $env:ProgramData 'UFW-Windows')
 }
 
-function Test-UfwReparsePoint([string]$Path) {
+function Get-UfwSharedStateDir { return (Join-Path $env:ProgramData 'UFW-Windows') }
+
+function Test-UfwTrustedSecurity($Security) {
+    $trusted = @('S-1-5-18', 'S-1-5-32-544')
+    $sidType = [System.Security.Principal.SecurityIdentifier]
+    if ($Security.GetOwner($sidType).Value -notin $trusted -or -not $Security.AreAccessRulesProtected) { return $false }
+    foreach ($rule in $Security.GetAccessRules($true, $true, $sidType)) {
+        if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted -and
+            (([int]$rule.FileSystemRights) -band (-bnot 0x1200A9))) { return $false }
+    }
+    return $true
+}
+
+function Test-UfwTrustedDir([string]$Path) {
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
-    return ($item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint))
+    if (-not $item -or -not $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { return $false }
+    return (Test-UfwTrustedSecurity (Get-Acl -LiteralPath $Path))
+}
+
+function New-UfwDirectorySecurity([string]$Sddl) {
+    $security = New-Object System.Security.AccessControl.DirectorySecurity
+    $security.SetSecurityDescriptorSddlForm($Sddl)
+    return $security
+}
+
+function New-UfwDirectory([string]$Path, $Security) {
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        [System.IO.FileSystemAclExtensions]::Create([System.IO.DirectoryInfo]::new($Path), $Security)
+    } else {
+        [void][System.IO.Directory]::CreateDirectory($Path, $Security)
+    }
+}
+
+function Initialize-UfwSharedDir {
+    $dir = Get-UfwSharedStateDir
+    if (Test-UfwTrustedDir $dir) { return $dir }
+    if (Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue) {
+        try { [System.IO.Directory]::Move($dir, "$dir.untrusted-$([guid]::NewGuid().ToString('N'))") }
+        catch { throw (New-UfwError 'err.stateDir' $dir) }
+    }
+    New-UfwDirectory $dir (New-UfwDirectorySecurity 'O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)')
+    if (-not (Test-UfwTrustedDir $dir)) { throw (New-UfwError 'err.stateDir' $dir) }
+    return $dir
 }
 
 function Initialize-UfwStateDir {
     $dir = Get-UfwStateDir
-    $shared = $dir.StartsWith($env:ProgramData + '\', [System.StringComparison]::OrdinalIgnoreCase)
-    if ($shared -and -not (Test-UfwAdmin)) { return $false }
-    if ($shared) {
-        foreach ($link in @($dir, (Join-Path $dir 'logs'), (Join-Path $dir 'backups'), (Join-Path $dir 'logs\ufw-audit.log'))) {
-            if (Test-UfwReparsePoint $link) { (Get-Item -LiteralPath $link -Force).Delete() }
-        }
+    if ($dir -ne (Get-UfwSharedStateDir)) {
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        return $true
     }
-    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    if ($shared) {
-        $acl = Get-Acl -LiteralPath $dir
-        $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-        if (-not $acl.AreAccessRulesProtected -or $owner -notin @('S-1-5-32-544', 'S-1-5-18')) {
-            $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
-            & $icacls $dir /setowner '*S-1-5-32-544' /T /C /L /Q | Out-Null
-            & $icacls $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /L /Q | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw (New-UfwError 'err.stateDir' $dir) }
-            if (Get-ChildItem -LiteralPath $dir -Force) { & $icacls "$dir\*" /reset /T /C /L /Q | Out-Null }
-        }
-    }
+    if (-not (Test-UfwAdmin)) { return $false }
+    [void](Initialize-UfwSharedDir)
     return $true
 }
 
