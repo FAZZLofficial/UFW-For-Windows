@@ -147,7 +147,7 @@ Check 'all-users update needs an administrator' ((Get-ErrorCode { Invoke-UfwInst
     [pscustomobject]@{ name = 'UFW-Windows-Setup-v9.0.0.exe'; browser_download_url = 'https://github.com/FAZZLofficial/UFW-For-Windows/releases/download/v9.0.0/a' },
     [pscustomobject]@{ name = 'SHA256SUMS.txt'; browser_download_url = 'https://github.com/FAZZLofficial/UFW-For-Windows/releases/download/v9.0.0/b' }) }) }) -eq 'adminRequired')
 function Test-UfwAdmin { return $true }
-function Initialize-UfwSharedDir { return $work }
+function New-UfwWorkDir { return (New-Item -ItemType Directory -Path (Join-Path $work ([guid]::NewGuid().ToString('N')))).FullName }
 $base = 'https://github.com/FAZZLofficial/UFW-For-Windows/releases/download/v9.0.0'
 $release = [pscustomobject]@{ Version = '9.0.0'; Url = 'u'; Assets = @(
     [pscustomobject]@{ name = 'UFW-Windows-Setup-v9.0.0.exe'; browser_download_url = "$base/UFW-Windows-Setup-v9.0.0.exe" },

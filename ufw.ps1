@@ -144,6 +144,8 @@ function Get-UfwStateDir {
     return (Join-Path $env:ProgramData 'UFW-Windows')
 }
 
+$script:ProtectedSddl = 'O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
+
 function Get-UfwSharedStateDir { return (Join-Path $env:ProgramData 'UFW-Windows') }
 
 function Test-UfwTrustedSecurity($Security) {
@@ -184,7 +186,7 @@ function Initialize-UfwSharedDir {
         try { [System.IO.Directory]::Move($dir, "$dir.untrusted-$([guid]::NewGuid().ToString('N'))") }
         catch { throw (New-UfwError 'err.stateDir' $dir) }
     }
-    New-UfwDirectory $dir (New-UfwDirectorySecurity 'O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)')
+    New-UfwDirectory $dir (New-UfwDirectorySecurity $script:ProtectedSddl)
     if (-not (Test-UfwTrustedDir $dir)) { throw (New-UfwError 'err.stateDir' $dir) }
     return $dir
 }

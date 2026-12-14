@@ -46,6 +46,11 @@ foreach ($mode in @('/CURRENTUSER', '/ALLUSERS')) {
         Assert-ProtectedState
         if (-not (Get-Item -Path "$state.untrusted-*")) { throw 'The untrusted folder was not moved aside.' }
         Write-Host 'PASS state folder is protected'
+        foreach ($shell in 'powershell', 'pwsh') {
+            & $shell -NoProfile -ExecutionPolicy Bypass -Command "`$env:UFW_SKIP_MAIN = '1'; . '$target\ufw.ps1'; `$w = New-UfwWorkDir; `$ok = Test-UfwTrustedDir `$w; Remove-Item -LiteralPath `$w -Recurse -Force; if (-not `$ok) { exit 1 }"
+            if ($LASTEXITCODE -ne 0) { throw "Protected update folder failed under $shell." }
+        }
+        Write-Host 'PASS update folder is protected'
     }
 
     $p = Start-Process -FilePath "$target\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru

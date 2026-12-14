@@ -65,9 +65,14 @@ function Get-UfwDownloadText([string]$Uri) {
 }
 
 function New-UfwWorkDir {
-    $base = [System.IO.Path]::GetTempPath()
-    if (Test-UfwAdmin) { $base = Initialize-UfwSharedDir }
-    $work = Join-Path $base ('ufw-update-' + [guid]::NewGuid().ToString('N'))
+    $name = [guid]::NewGuid().ToString('N')
+    if (Test-UfwAdmin) {
+        $work = Join-Path $env:ProgramData "UFW-Windows-update-$name"
+        New-UfwDirectory $work (New-UfwDirectorySecurity $script:ProtectedSddl)
+        if (-not (Test-UfwTrustedDir $work)) { throw (New-UfwError 'err.stateDir' $work) }
+        return $work
+    }
+    $work = Join-Path ([System.IO.Path]::GetTempPath()) "ufw-update-$name"
     New-Item -ItemType Directory -Path $work | Out-Null
     return $work
 }
