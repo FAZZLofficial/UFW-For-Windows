@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    name: Tests (${{ matrix.shell }})
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Syntax check
+        shell: ${{ matrix.shell }}
+        run: |
+          $failed = $false
+          foreach ($file in Get-ChildItem -Recurse -Filter *.ps1) {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+            foreach ($e in $errors) { Write-Host "::error file=$($file.FullName),line=$($e.Extent.StartLineNumber)::$($e.Message)"; $failed = $true }
+          }
+          if ($failed) { exit 1 }
+
+      - name: Unit tests
+        shell: ${{ matrix.shell }}
+        run: |
+          ./tests/Test-UfwParser.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./tests/Test-UfwFeatures.ps1
+
+  lint:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force
+          $findings = @(Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1)
+          $findings | Format-Table -AutoSize | Out-String | Write-Host
+          if ($findings.Count) { exit 1 }
+      - name: Version consistency
+        shell: pwsh
+        run: ./scripts/Test-Version.ps1
+
+  installer:
+    runs-on: windows-latest
+    needs: [test, lint]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Build installer
+        shell: powershell
+        run: ./scripts/Build-Release.ps1
+
+      - name: Install, upgrade and uninstall test
+        shell: powershell
+        run: ./tests/Test-Installer.ps1
+
+      - name: Firewall integration test
+        shell: powershell
+        env:
+          UFW_ALLOW_FIREWALL_TESTS: '1'
+        run: ./tests/Test-UfwIntegration.ps1
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-dev-build
+          path: |
+            dist/*.exe
+            dist/SHA256SUMS.txt

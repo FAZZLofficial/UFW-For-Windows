@@ -1,180 +1,292 @@
 <p align="center">
-  <img src="logo.jpg" alt="UFW for Windows" width="220" />
+  <img src="assets/banner.webp" alt="UFW for Windows" width="800">
 </p>
 
-# UFW for Windows Server (2016, 2019, 2022, 2025) & Windows 10 / 11
+<p align="center">
+  <a href="https://github.com/FAZZLofficial/UFW-For-Windows/releases/latest"><img src="https://img.shields.io/github/v/release/FAZZLofficial/UFW-For-Windows?label=release" alt="Latest release"></a>
+  <a href="https://github.com/FAZZLofficial/UFW-For-Windows/actions/workflows/ci.yml"><img src="https://github.com/FAZZLofficial/UFW-For-Windows/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/FAZZLofficial/UFW-For-Windows/releases"><img src="https://img.shields.io/github/downloads/FAZZLofficial/UFW-For-Windows/total" alt="Downloads"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/FAZZLofficial/UFW-For-Windows" alt="License: GPLv3"></a>
+</p>
 
-A native command line that emulates Linux **UFW (Uncomplicated Firewall)** on Windows. Rules are created in **Windows Defender Firewall** through the built-in `NetSecurity` PowerShell cmdlets. No service, daemon or agent is installed.
+**UFW for Windows** lets you manage Windows Defender Firewall with the commands you know from Linux: `ufw allow 80/tcp`, `ufw status`, `ufw delete 2`. It is a small PowerShell tool with no dependencies, for Windows 10/11 and Windows Server.
 
-[![Release](https://img.shields.io/github/v/release/FAZZLofficial/UFW-For-Windows?style=flat-square)](https://github.com/FAZZLofficial/UFW-For-Windows/releases)
-[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20Server%202016%20|%202019%20|%202022%20|%202025%20|%20Windows%2010%2F11-blue?style=flat-square)](https://github.com/FAZZLofficial/UFW-For-Windows)
+<p align="center">
+  <a href="https://github.com/FAZZLofficial/UFW-For-Windows/releases/latest"><b>Download the latest release</b></a> ·
+  <a href="https://www.fazzl.dev">fazzl.dev</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
----
+> Features marked **1.2** are part of version 1.2.0, which is not released yet.
 
-## What's new in 1.1.x
+## Quick start
 
-- **Install mode you choose:** *for all users* (administrator, Program Files, any administrator can manage it) or *only for me* (no administrator needed for installing; the installation can only be used by the user who installed it).
-- **Access control:** every installation records its owner. A per-user installation refuses to run for any other Windows account. All changes require an elevated (administrator) shell.
-- **More of the Linux UFW syntax:** `allow/deny/reject` with `in|out`, `on <interface>`, `proto`, `from ... port`, `to ... port`, comma lists, port ranges with `-` or `:`, ICMP, `program <exe>`, `comment`, `delete` by number or by rule, `default`, `logging`, `status numbered|verbose`, `show added|listening|raw`, `reload`, `reset`, `--dry-run`, `--force`.
-- **Safety:** lock-out warning before `ufw enable` when your remote session's port has no allow rule, confirmation prompts (Linux style, skippable with `--force`), duplicate rules are skipped, input validation on every value.
-- **Audit log** of all changes: `%ProgramData%\UFW-Windows\logs\ufw-audit.log` (all-users) or `%LOCALAPPDATA%\UFW-Windows\logs\ufw-audit.log` (per-user).
-- **Installer:** supports Windows 10+/Server 2016+, upgrades in place (same AppId, rules are kept, old 1.0.x rules keep working), correct PATH handling for both install modes, optional rule removal on uninstall, silent switches.
+Windows Defender Firewall is normally already on and blocks incoming connections, so usually you only open what you need. Open PowerShell **as Administrator**:
 
----
-
-## 🚀 Installation
-
-### 1. Setup installer (recommended)
-1. Download `UFW-Windows-Setup-v1.1.2.exe` from [GitHub Releases](https://github.com/FAZZLofficial/UFW-For-Windows/releases).
-2. Run it. On the install-mode prompt choose:
-   - **Install for all users** – needs administrator rights, installs to `C:\Program Files\UFW-Windows`, usable by everyone who can elevate.
-   - **Install only for me** – installs to `%LOCALAPPDATA%\Programs\UFW-Windows`, usable only by your Windows account.
-3. Open a **new** Administrator terminal (`cmd` or PowerShell) and run `ufw status`.
-
-### 2. Updating
-Run the newer setup file. It upgrades the existing installation in place, keeps the install mode and folder, and keeps your firewall rules. Your rules are never removed by an update.
-
-### 3. Uninstalling
-- **Windows Settings > Apps > Installed apps > UFW for Windows Server > Uninstall**.
-- You are asked whether to also delete the firewall rules named `UFW-*`. The default is **No** (rules stay active). Remove them later with `ufw reset` or the prompt.
-- The uninstaller always removes the folder and the PATH entry for the matching install mode.
-
-### 4. Unattended / silent installation (SysAdmins & automation)
-```cmd
-:: all users (run from an elevated prompt)
-UFW-Windows-Setup-v1.1.2.exe /VERYSILENT /NORESTART /ALLUSERS
-
-:: only for the current user (no elevation needed)
-UFW-Windows-Setup-v1.1.2.exe /VERYSILENT /NORESTART /CURRENTUSER
-```
-Silent uninstall that also removes the UFW rules:
-```cmd
-"C:\Program Files\UFW-Windows\unins000.exe" /VERYSILENT /PURGERULES=1
+```powershell
+ufw status verbose                                        # state, default policies, UFW rules
+ufw allow 80,443/tcp                                      # web server
+ufw allow from 192.168.1.0/24 to any port 3306 proto tcp  # database, local network only
+ufw status numbered
+ufw delete 2                                              # remove a rule again
 ```
 
----
+Add `--dry-run` to any command to see what it would do without changing anything.
 
-## 🔐 Security model
+`ufw status` lists only the rules created by UFW. Windows keeps its own rules, for example for Remote Desktop or OpenSSH. A `ufw deny` rule **overrides** those, so never deny the port you are connected through. `ufw enable` is only needed if the status shows `inactive`.
 
-| | Install for all users | Install only for me |
+## Permissions and safety
+
+UFW for Windows has no user accounts or roles of its own. What you may do is decided by Windows.
+
+| Commands | Administrator needed |
+|---|---|
+| `status`, `show`, `version`, `help`, `config`, `completion`, `update --check`, anything with `--dry-run` | no |
+| `backup` | no, if you can write to the target folder |
+| `allow`, `deny`, `reject`, `delete`, `default`, `logging`, `enable`, `disable`, `reload`, `reset`, `restore` | **yes** |
+| `update` (installing) | installation for all users: Windows asks for it |
+
+- **Install for all users on servers.** The program files are then in `Program Files`, where only administrators can change them. An "only for me" installation is in your user profile: any program running under your account could alter it, and you run it as administrator to change rules.
+- The "only this account" check of a per-user installation is a convenience, not a security boundary.
+- Only rules named `UFW-*` are changed or removed.
+- `enable`, `delete`, `reset`, `restore` and `update` ask before they act (`--force` skips the question, except for unsigned updates). `disable`, `default`, `allow` and `deny` act immediately.
+- `restore`, `reset` and `delete` write a backup first.
+- Changes and failed attempts are logged to `%ProgramData%\UFW-Windows\logs` (per-user installation: `%LOCALAPPDATA%`). For all-users installations that folder can only be changed by administrators; other local users can read it.
+
+## Installation
+
+### Setup program
+
+Download `UFW-Windows-Setup-vX.Y.Z.exe` from the [releases page](https://github.com/FAZZLofficial/UFW-For-Windows/releases/latest) and run it. You can choose:
+
+| Mode | Administrator for setup | Who can use it |
 |---|---|---|
-| Location | `C:\Program Files\UFW-Windows` | `%LOCALAPPDATA%\Programs\UFW-Windows` |
-| Who can run `ufw` | every user, status is read-only for non-admins | only the installing user (other accounts are refused) |
-| Changing rules / firewall | administrator rights required | administrator rights required |
-| Audit log | `%ProgramData%\UFW-Windows\logs` | `%LOCALAPPDATA%\UFW-Windows\logs` |
+| All users | yes | every account (changing rules needs administrator) |
+| Only for me | no | the installing account only (changing rules needs administrator) |
 
-Notes:
-- Windows Firewall rules are machine-wide. "Only for me" restricts **who may use the UFW command**; an administrator can still manage the Windows firewall directly.
-- `ufw.install.json` (written by the installer) records the install mode and the owner's SID. Do not edit it.
+Unattended:
 
----
-
-## 🛠 Usage
-
-### Rules
 ```powershell
-ufw allow 80/tcp                       # single port
-ufw allow 25565                        # TCP and UDP
-ufw allow 80,443/tcp                   # port list
-ufw allow 7000:7010/udp                # range (7000-7010 also works)
-ufw allow ssh                          # service alias (see table below)
-ufw allow in on Ethernet proto tcp from 192.168.1.0/24 to any port 3389
-ufw allow out to 10.0.0.5 port 443 proto tcp
-ufw allow proto icmp                   # ICMPv4 echo and friends
-ufw allow program "C:\Apps\game.exe" comment "game server"
-ufw deny from 45.33.32.1               # block an address completely
-ufw reject 8080/tcp                    # Windows has no REJECT: this is a silent DENY
-```
-Grammar: `ufw allow|deny|reject [in|out] [on IFACE] [proto P] [from SRC [port P]] [to DST [port P]] [program PATH] [comment TEXT]`
-`SRC`/`DST` accept `any`, an IP, a CIDR (`10.0.0.0/24`), an IP range (`10.0.0.1-10.0.0.9`), comma lists and the Windows keywords `localsubnet`, `dns`, `dhcp`, `wins`, `defaultgateway`, `intranet`, `internet`.
-
-### Service aliases
-| Alias | Port | Alias | Port |
-|---|---|---|---|
-| `ftp` | 21/tcp | `mysql` | 3306/tcp |
-| `ssh` | 22/tcp | `rdp` | 3389/tcp |
-| `telnet` | 23/tcp | `vnc` | 5900/tcp |
-| `smtp` | 25/tcp | `winrm-http` / `winrm-https` | 5985 / 5986 /tcp |
-| `dns` | 53/tcp+udp | `redis` | 6379/tcp |
-| `dhcp` / `tftp` | 67/udp, 69/udp | `postgres` | 5432/tcp |
-| `http` / `https` | 80/tcp, 443/tcp | `mongodb` | 27017/tcp |
-| `kerberos` | 88/tcp+udp | `openvpn` / `wireguard` | 1194/udp, 51820/udp |
-| `pop3` / `imap` / `smb` | 110, 143, 445 /tcp | `http-alt` / `https-alt` | 8080, 8443 /tcp |
-| `ntp` / `snmp` / `syslog` | 123, 161, 514 /udp | `ldap` / `ldaps` | 389, 636 /tcp |
-
-Full list: see `ufw.ps1` (`$script:Services`).
-
-### Status, delete, enable
-```powershell
-ufw status                  # active/inactive and rules
-ufw status verbose          # adds logging and default policies
-ufw status numbered         # rules with numbers
-ufw delete 2                # delete rule number 2 (asks for confirmation)
-ufw delete allow 80/tcp     # delete by definition
-ufw enable                  # firewall on for all profiles, also on startup
-ufw disable
+.\UFW-Windows-Setup-v1.2.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS
 ```
 
-### Defaults, logging, maintenance
+Use `/CURRENTUSER` for a per-user installation. Open a new terminal afterwards so that `ufw` is on the `PATH`.
+
+Windows may show a warning when you start it, see [below](#why-does-windows-warn-about-the-installer).
+
+### Why does Windows warn about the installer?
+
+The setup program is **not digitally signed**, so Windows SmartScreen may say "Windows protected your PC" and list an unknown publisher.
+
+**Why:** a code signing certificate is either paid and renewed regularly, or granted by a program that has to accept the project first. UFW for Windows is a free open-source project and has neither yet. Signing is planned for later.
+
+**What the warning means:** Windows does not know who published the file. It is not a malware detection. It also does not prove that a file is safe, so check where yours came from:
+
+1. Download only from the [releases page of this repository](https://github.com/FAZZLofficial/UFW-For-Windows/releases).
+2. From 1.2.0 on, compare the checksum with `SHA256SUMS.txt` from the same release:
+
+   ```powershell
+   Get-FileHash .\UFW-Windows-Setup-v1.2.0.exe -Algorithm SHA256
+   ```
+
+3. Read the code if you like. The tool is plain PowerShell, the installer script is `installer.iss`, and you can build the setup yourself with `build.cmd`.
+
+If the source and the checksum are right, choose **More info → Run anyway**. If your antivirus reports malware, do not run the file and [open an issue](https://github.com/FAZZLofficial/UFW-For-Windows/issues).
+
+### Portable
+
+Clone the repository and run `.\ufw.cmd` from the folder.
+
+## Updating (1.2)
+
 ```powershell
-ufw default deny incoming
-ufw default allow outgoing
-ufw logging medium          # off | low | medium | high | full  (on = low)
-ufw reload
-ufw reset                   # deletes all UFW rules, defaults, disables the firewall
-ufw show added              # re-creatable ufw commands for all rules
-ufw show listening          # listening TCP/UDP ports and their process
-ufw show raw                # raw Windows firewall rule details
 ufw version
+ufw update --check     # only look for a new release
+ufw update             # download, verify and install, after asking
 ```
 
-### Global options
-- `--dry-run` shows what would change without changing anything (no administrator rights needed).
-- `--force` skips confirmation prompts (for scripts).
+- Only stable releases from this repository are considered.
+- The download is checked against the release checksum (and against the signature, once releases are signed). If a check fails, nothing is run.
+- Because releases are unsigned, `ufw update` shows a notice and only installs after you confirm at the keyboard.
+- Versions before 1.2.0 have no `update` command: run the new setup once by hand. Rules and the install mode are kept.
 
-Example: `ufw --dry-run --force allow 443/tcp`
+**Update check:** at most once a day, `ufw` asks GitHub for the latest version in a separate background process and shows a one-line notice. The request contains no information about your computer or rules. There is no telemetry. It is skipped for redirected output, `--json`, `--dry-run` and CI. Turn it off with `ufw config set update-check off` or the environment variable `UFW_NO_UPDATE_CHECK=1`.
 
-### Exit codes
-`0` success, `1` error (also for denied access, invalid rule, or rule not found).
+## Commands
 
----
+| Command | Purpose |
+|---|---|
+| `status [numbered] [verbose]` | state and rules |
+| `enable`, `disable`, `reload` | switch the firewall (all profiles) |
+| `allow`, `deny`, `reject <rule>` | add a rule |
+| `delete <number\|port>` / `delete allow\|deny <rule>` | remove rules |
+| `default allow\|deny incoming\|outgoing` | default policy |
+| `logging on\|off\|low\|medium\|high\|full` | Windows firewall log |
+| `show added\|listening\|raw` | rules as commands, open ports, raw details |
+| `reset` | remove all UFW rules, restore defaults, disable |
+| `backup [file]`, `restore <file>` | **1.2** save and restore the configuration |
+| `config`, `completion`, `update` | **1.2** settings, tab completion, updates |
+| `version`, `help` | information |
 
-## ⚠️ Differences to Linux UFW
+Options: `--dry-run`, `--force`, and since **1.2** `--json`, `--no-color`, `--ascii`, `--lang en|de`.
+
+Exit codes: `0` success, `1` error (invalid input, missing rights, rule not found, failed update).
+
+### Rule syntax
+
+```text
+ufw allow|deny|reject [in|out] [on IFACE] [proto tcp|udp|icmp|icmpv6|ah|esp|gre]
+                      [from SRC [port P]] [to DST [port P]] [program "PATH"] [comment "TEXT"]
+ufw allow|deny|reject <port>[,<port>...][/tcp|/udp]
+ufw allow|deny|reject <service>[/tcp|/udp]
+```
+
+```powershell
+ufw allow 25565                          # TCP and UDP
+ufw allow 7000:7010/udp
+ufw allow from 192.168.1.0/24 to any port 3389 proto tcp
+ufw allow out to 10.0.0.5 port 443 proto tcp
+ufw deny from 45.33.32.1
+ufw allow program "C:\Apps\game.exe" comment "game server"
+```
+
+Services include `ssh` (22), `http` (80), `https` (443), `rdp` (3389), `dns` (53), `smtp` (25), `smb` (445), `mssql` (1433), `mysql` (3306), `postgres` (5432), `winrm-http` (5985), `wireguard` (51820). The full list is in `ufw.ps1`.
+
+## Backup and restore (1.2)
+
+```powershell
+ufw backup C:\Temp\firewall.json
+ufw restore C:\Temp\firewall.json --dry-run    # preview only
+ufw restore C:\Temp\firewall.json              # preview, confirm, apply
+```
+
+- Only rules created by UFW (`UFW-*`) are saved or changed. Other firewall rules are never touched.
+- By default missing rules are added. Identical rules are skipped and contradicting rules are reported and left alone.
+- `--replace` also removes UFW rules that are not in the file. `--settings` also applies default policies, logging and enabled state.
+- An automatic backup is written before `restore`, `reset` and `delete`; the last 20 are kept in `%ProgramData%\UFW-Windows\backups` (per-user installation: `%LOCALAPPDATA%`).
+- The file is validated like typed input. Nothing in it is executed.
+
+## JSON output (1.2)
+
+```powershell
+(ufw --json status | ConvertFrom-Json).data.rules
+```
+
+Supported by `status`, `show`, `version`, `update --check`, `config`, `backup`, `completion status` and `restore --dry-run`. Commands that change the firewall reject `--json`. Every response has the same envelope:
+
+```json
+{
+  "schemaVersion": 1,
+  "tool": "ufw",
+  "toolVersion": "1.2.0",
+  "command": "status",
+  "success": true,
+  "data": {
+    "active": true,
+    "logging": "off",
+    "defaults": { "incoming": "deny", "outgoing": "allow", "routed": "disabled" },
+    "rules": [
+      {
+        "number": 1,
+        "action": "allow",
+        "direction": "in",
+        "protocol": "tcp",
+        "from": { "addresses": [], "ports": [] },
+        "to": { "addresses": [], "ports": ["22"] },
+        "interface": null,
+        "program": null,
+        "comment": null,
+        "enabled": true,
+        "command": "ufw allow in proto tcp to any port 22"
+      }
+    ]
+  },
+  "error": null,
+  "warnings": []
+}
+```
+
+On failure `success` is `false`, `data` is `null`, `error` holds `code` and `message`, and the exit code is `1`. JSON output is ASCII and always English. New fields may be added within a `schemaVersion`; renaming or removing one increases it.
+
+## Tab completion (1.2)
+
+```powershell
+ufw completion install      # adds a marked block to your PowerShell profile
+ufw completion status
+ufw completion uninstall
+```
+
+Works in Windows PowerShell 5.1 and PowerShell 7+. `ufw sta` + <kbd>Tab</kbd> gives `ufw status`. It uses fixed lists only: no network, no administrator rights, nothing is executed. Profile scripts need an execution policy such as `RemoteSigned`.
+
+## Language and appearance (1.2)
+
+```powershell
+ufw config set language de     # en (default), de, auto
+ufw --lang de status
+```
+
+Command names stay English. Colors are turned off by `--no-color`, the `NO_COLOR` variable or redirected output. `--ascii` avoids box-drawing characters. To add a language, copy `lang\en.json` to `lang\<code>.json` and translate the values.
+
+## Compatibility
+
+| System | Status |
+|---|---|
+| Windows 11, Windows 10 | supported |
+| Windows Server 2016, 2019, 2022, 2025 | supported |
+| Windows PowerShell 5.1 | required (used by `ufw.cmd`) |
+| PowerShell 7+ | can call `ufw`; tab completion supported |
+| Windows Terminal and the classic console | supported |
+
+## Differences to Linux UFW
 
 | Linux UFW | UFW for Windows |
 |---|---|
-| Rules are evaluated in order (first match) | Windows Firewall: **block rules always win** over allow rules; order is not configurable |
-| `ufw insert N ...` | not supported (no ordering) |
-| `ufw limit ...` (rate limiting) | not supported (Windows Firewall has no rate limiting). Use `allow` plus your own limits |
-| `ufw reject` sends a reset/ICMP error | Windows has no REJECT; the rule drops packets silently |
-| `ufw app list` / application profiles | not supported; use `program <path>` |
-| `ufw route ...` / `default ... routed` | not supported |
-| `ufw logging` | logs to the Windows log file `pfirewall.log` (set by `logging`) |
-| IPv4 / IPv6 separate rules (`(v6)`) | handled by Windows automatically when no address is given |
+| First matching rule wins | **Block rules always win**; order cannot be configured |
+| `insert` | not supported |
+| `limit` | not supported (no rate limiting in Windows Firewall) |
+| `reject` answers the sender | silently drops, like `deny` |
+| `app` profiles | not supported, use `program <path>` |
+| `route`, routed policy | not supported |
+| Separate `(v6)` rules | Windows covers IPv4 and IPv6 when no address is given |
 
----
+Rules are named `UFW-<number>-<hash>` in the group `UFW`.
 
-## 🏗 Architecture & technical details
+## Troubleshooting
 
-- **Backend:** `New-NetFirewallRule`, `Get-NetFirewallRule`, `Set-NetFirewallProfile` and related NetSecurity cmdlets.
-- **Rule naming:** `UFW-<sequence>-<hash>` in the group `UFW`. The hash identifies the rule definition, so duplicates are detected. Rules from 1.0.x (`UFW-IN-Allow-...`) are still shown and can be deleted.
-- **Rule isolation:** only rules named `UFW-*` are read, changed or removed. Other firewall rules are never touched.
-- **Input validation:** every port, protocol, address, interface and program is validated before a rule is created. Nothing is passed to a shell.
-- **Requirements:** Windows PowerShell 5.1 (built into Windows 10/11 and Server 2016+).
+| Problem | Solution |
+|---|---|
+| `ufw` is not recognised | Open a new terminal after installing. |
+| "Administrator privileges are required" | Start PowerShell as Administrator. |
+| "Confirmation required but no interactive input" | Add `--force` in scripts. |
+| Locked out risk when enabling remotely | Allow your port first, e.g. `ufw allow 22/tcp`. |
+| A rule has no effect | Look for a blocking rule: block wins over allow. Group policy can also override local rules. |
+| Completion does not load | `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, then open a new window. |
+| Update check fails | The computer is offline or GitHub limited the address; everything else keeps working. |
 
-## 🧪 Tests
+## FAQ
 
-The parser and rule-building logic has offline unit tests that do not touch the firewall:
+**Does it replace Windows Defender Firewall?** No. It only creates and reads rules in it.
+
+**Will it change my existing rules?** No. Only `UFW-*` rules.
+
+**Are rules removed on uninstall?** Only if you choose so (silent: `/PURGERULES=1`). They are kept by default.
+
+**Does it need the internet?** No. Only the update check and `ufw update` connect to GitHub.
+
+## Development
+
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-UfwParser.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-UfwFeatures.ps1
+.\build.cmd        # unsigned installer in dist\ (needs Inno Setup 6)
 ```
-The CI workflow runs them and checks the script syntax before building the installer.
 
-## ⚖️ Disclaimer
+The unit tests do not change the firewall. See [CONTRIBUTING.md](CONTRIBUTING.md), [RELEASE.md](RELEASE.md), [ROADMAP.md](ROADMAP.md) and [SECURITY.md](SECURITY.md).
 
-This project is an independent, clean-room CLI implementation inspired by the syntax of Canonical's Uncomplicated Firewall (UFW). It is not affiliated with, endorsed by, or associated with Canonical Ltd., Ubuntu, or Microsoft Corporation. Windows and Windows Defender are registered trademarks of Microsoft Corporation.
+## Disclaimer
 
-## 📄 License
+An independent, clean-room implementation inspired by the command syntax of Canonical's Uncomplicated Firewall. Not affiliated with or endorsed by Canonical Ltd., Ubuntu or Microsoft Corporation. Windows and Windows Defender are trademarks of Microsoft Corporation.
 
-This project is licensed under the [GNU General Public License v3.0 (GPLv3)](LICENSE) - Copyright (c) 2026 FAZZL.
+## License
+
+[GNU General Public License v3.0](LICENSE) - Copyright (c) 2026 FAZZL.

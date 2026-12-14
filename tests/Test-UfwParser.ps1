@@ -1,5 +1,6 @@
-﻿# Offline unit tests for the ufw parser (no firewall changes are made).
+# Offline unit tests for the ufw parser (no firewall changes are made).
 # Run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-UfwParser.ps1
+. (Join-Path $PSScriptRoot 'Guard.ps1')
 $env:UFW_SKIP_MAIN = '1'
 . (Join-Path (Split-Path -Parent $PSScriptRoot) 'ufw.ps1')
 $script:InstallInfo = [pscustomobject]@{ InstallMode = 'AllUsers'; OwnerSid = ''; OwnerName = '' }

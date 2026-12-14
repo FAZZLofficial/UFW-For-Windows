@@ -1,9 +1,12 @@
-; UFW for Windows Server - Inno Setup script
-; Version 1.1.2
-; Build with build.cmd (requires Inno Setup 6) or ISCC.exe installer.iss
+﻿; UFW for Windows - Inno Setup script
+; Build with build.cmd (requires Inno Setup 6)
 
-#define MyAppName "UFW for Windows Server"
-#define MyAppVersion "1.1.2"
+#define MyAppName "UFW for Windows"
+#ifndef MyAppVersion
+  #define VersionHandle FileOpen(SourcePath + "VERSION")
+  #define MyAppVersion Trim(FileRead(VersionHandle))
+  #expr FileClose(VersionHandle)
+#endif
 #define MyAppPublisher "FAZZL"
 #define MyAppURL "https://github.com/FAZZLofficial/UFW-For-Windows"
 #define MyAppExeName "ufw.cmd"
@@ -22,6 +25,7 @@ AppComments=Linux UFW compatible firewall command line for Windows Defender Fire
 VersionInfoVersion={#MyAppVersion}.0
 VersionInfoProductName={#MyAppName}
 VersionInfoCompany={#MyAppPublisher}
+VersionInfoProductTextVersion={#MyAppVersion}
 UninstallDisplayName={#MyAppName} {#MyAppVersion}
 DefaultDirName={autopf}\UFW-Windows
 DefaultGroupName={#MyAppName}
@@ -47,8 +51,12 @@ LicenseFile=LICENSE
 ; --- Branding & Icons ---
 SetupIconFile=icon.ico
 UninstallDisplayIcon={app}\icon.ico
-WizardImageFile=WizardImage.bmp
-WizardSmallImageFile=WizardSmall.bmp
+WizardImageFile=WizardImage.bmp,WizardImage-2x.bmp
+WizardSmallImageFile=WizardSmall.bmp,WizardSmall-2x.bmp
+#ifdef SignToolName
+SignTool={#SignToolName}
+SignedUninstaller=yes
+#endif
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -67,10 +75,20 @@ german.SidFailed=Die Benutzerkennung für die Installation nur für diesen Benut
 [Files]
 Source: "ufw.cmd"; DestDir: "{app}"; Flags: ignoreversion
 Source: "ufw.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "VERSION"; DestDir: "{app}"; Flags: ignoreversion
+Source: "lib\*.ps1"; DestDir: "{app}\lib"; Flags: ignoreversion
+Source: "lang\*.json"; DestDir: "{app}\lang"; Flags: ignoreversion
+Source: "completion\ufw-completion.ps1"; DestDir: "{app}\completion"; Flags: ignoreversion
+Source: "CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "icon.ico"; DestDir: "{app}"; Flags: ignoreversion
-Source: "logo.jpg"; DestDir: "{app}"; Flags: ignoreversion
+
+[InstallDelete]
+Type: files; Name: "{app}\logo.jpg"
+
+[UninstallRun]
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\ufw.ps1"" completion uninstall"; Flags: runhidden; RunOnceId: "UfwCompletion"
 
 [UninstallDelete]
 Type: files; Name: "{app}\ufw.install.json"
@@ -175,18 +193,23 @@ end;
 
 procedure WriteInstallInfo(AllUsers: Boolean);
 var
-    Sid, Json: string;
+    Sid, Json, Source: string;
 begin
+    if CompareText(ExpandConstant('{param:SOURCE|}'), 'winget') = 0 then
+        Source := 'winget'
+    else
+        Source := 'setup';
+
     if AllUsers then
     begin
-        Json := '{"Version":"{#MyAppVersion}","InstallMode":"AllUsers","OwnerSid":"","OwnerName":""}';
+        Json := '{"Version":"{#MyAppVersion}","InstallMode":"AllUsers","OwnerSid":"","OwnerName":"","InstallSource":"' + Source + '"}';
     end
     else
     begin
         Sid := GetCurrentUserSid();
         if Sid = '' then
-            MsgBox(CustomMessage('SidFailed'), mbError, MB_OK);
-        Json := '{"Version":"{#MyAppVersion}","InstallMode":"CurrentUser","OwnerSid":"' + Sid + '","OwnerName":"' + ExpandConstant('{username}') + '"}';
+            SuppressibleMsgBox(CustomMessage('SidFailed'), mbError, MB_OK, IDOK);
+        Json := '{"Version":"{#MyAppVersion}","InstallMode":"CurrentUser","OwnerSid":"' + Sid + '","OwnerName":"' + ExpandConstant('{username}') + '","InstallSource":"' + Source + '"}';
     end;
     SaveStringToFile(ExpandConstant('{app}\' + InstallInfoName), Json, False);
 end;
@@ -201,6 +224,15 @@ begin
     Result := Exec(PowerShellPath(), Cmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
 end;
 
+procedure SecureStateFolder();
+var
+    ResultCode: Integer;
+begin
+    if not Exec(PowerShellPath(), '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\ufw.ps1') + '" __secure-state',
+        '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+        Log('The state folder could not be secured.');
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
     AllUsers: Boolean;
@@ -209,6 +241,8 @@ begin
     begin
         AllUsers := IsAdminInstallMode();
         WriteInstallInfo(AllUsers);
+        if AllUsers then
+            SecureStateFolder();
         AddToPath(AllUsers, ExpandConstant('{app}'));
     end;
 end;
@@ -235,7 +269,7 @@ begin
         if PurgeRules then
         begin
             if not PurgeFirewallRules() then
-                MsgBox(CustomMessage('PurgeFailed'), mbError, MB_OK);
+                SuppressibleMsgBox(CustomMessage('PurgeFailed'), mbError, MB_OK, IDOK);
         end;
     end;
 end;

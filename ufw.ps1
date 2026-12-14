@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 <#
-    UFW for Windows Server v1.1.2
+    UFW for Windows
     Linux UFW compatible command line front end for Windows Defender Firewall.
     Copyright (c) 2026 FAZZL - GPLv3 (see LICENSE)
 
@@ -10,8 +10,8 @@
 
 $ErrorActionPreference = 'Stop'
 
-$script:UfwVersion   = '1.1.2'
-$script:AppRoot      = Split-Path -Parent $MyInvocation.MyCommand.Path
+$script:AppRoot      = $PSScriptRoot
+$script:UfwVersion   = (Get-Content -LiteralPath (Join-Path $script:AppRoot 'VERSION') -TotalCount 1).Trim()
 $script:DryRun      = $false
 $script:Force       = $false
 $script:InstallInfo  = $null
@@ -75,7 +75,15 @@ $script:AddressKeywords = @{
     'internet'       = 'Internet'
 }
 
-$script:WriteCommands = @('enable', 'disable', 'reload', 'reset', 'default', 'logging', 'allow', 'deny', 'reject', 'delete')
+$script:WriteCommands = @('enable', 'disable', 'reload', 'reset', 'default', 'logging', 'allow', 'deny', 'reject', 'delete', 'restore')
+$script:CommandNames = @('enable', 'disable', 'reload', 'reset', 'default', 'logging', 'allow', 'deny', 'reject', 'delete',
+    'status', 'show', 'app', 'backup', 'restore', 'config', 'completion', 'update', 'version', 'help')
+$script:JsonCommands = @('status', 'show', 'version', '--version', '-v', 'update', 'config', 'completion', 'backup', 'restore')
+
+foreach ($module in @('Console', 'Json', 'Settings', 'Update', 'Backup', 'Completion')) {
+    . (Join-Path $script:AppRoot "lib\$module.ps1")
+}
+Set-UfwLanguage 'en'
 
 #region Helpers
 
@@ -88,25 +96,31 @@ function Get-UfwInstallInfo {
     $file = Join-Path $script:AppRoot 'ufw.install.json'
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
         # Manual (non-installer) use: behaves like an all-users installation.
-        return [pscustomobject]@{ InstallMode = 'AllUsers'; OwnerSid = ''; OwnerName = '' }
+        return [pscustomobject]@{ InstallMode = 'AllUsers'; OwnerSid = ''; OwnerName = ''; InstallSource = 'manual' }
     }
     try {
         $data = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
     } catch {
-        throw "Installation metadata '$file' is unreadable. Reinstall UFW for Windows."
+        throw (New-UfwError 'err.metadata' $file)
     }
     $mode = [string]$data.InstallMode
     if ($mode -notin @('AllUsers', 'CurrentUser')) {
-        throw "Installation metadata has an unknown InstallMode '$mode'. Reinstall UFW for Windows."
+        throw (New-UfwError 'err.metadataMode' $mode)
     }
     if ($mode -eq 'CurrentUser' -and [string]::IsNullOrEmpty([string]$data.OwnerSid)) {
-        throw "Per-user installation has no owner recorded. Reinstall UFW for Windows."
+        throw (New-UfwError 'err.metadataOwner')
     }
     return [pscustomobject]@{
         InstallMode = $mode
         OwnerSid    = [string]$data.OwnerSid
         OwnerName   = [string]$data.OwnerName
+        InstallSource = $(if ([string]$data.InstallSource -eq 'winget') { 'winget' } else { 'setup' })
     }
+}
+
+function Get-UfwInstallSource {
+    if ($script:InstallInfo -and $script:InstallInfo.InstallSource) { return $script:InstallInfo.InstallSource }
+    return 'manual'
 }
 
 # Enforces who may use this installation: all-users = any user (writes need admin);
@@ -116,10 +130,10 @@ function Assert-UfwAccess {
     $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
     $info = $script:InstallInfo
     if ($info.InstallMode -eq 'CurrentUser' -and $identity.User.Value -ne $info.OwnerSid) {
-        throw "This UFW installation is private to user '$($info.OwnerName)'. You are running as '$($identity.Name)'."
+        throw (New-UfwError 'err.privateInstall' $info.OwnerName $identity.Name)
     }
     if ($Write -and -not $script:DryRun -and -not (Test-UfwAdmin)) {
-        throw 'Administrator privileges are required for this command. Open the shell as Administrator.'
+        throw (New-UfwError 'err.adminRequired')
     }
 }
 
@@ -130,25 +144,55 @@ function Get-UfwStateDir {
     return (Join-Path $env:ProgramData 'UFW-Windows')
 }
 
+function Test-UfwReparsePoint([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    return ($item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint))
+}
+
+function Initialize-UfwStateDir {
+    $dir = Get-UfwStateDir
+    $shared = $dir.StartsWith($env:ProgramData + '\', [System.StringComparison]::OrdinalIgnoreCase)
+    if ($shared -and -not (Test-UfwAdmin)) { return $false }
+    if ($shared) {
+        foreach ($link in @($dir, (Join-Path $dir 'logs'), (Join-Path $dir 'backups'), (Join-Path $dir 'logs\ufw-audit.log'))) {
+            if (Test-UfwReparsePoint $link) { (Get-Item -LiteralPath $link -Force).Delete() }
+        }
+    }
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    if ($shared) {
+        $acl = Get-Acl -LiteralPath $dir
+        $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+        if (-not $acl.AreAccessRulesProtected -or $owner -notin @('S-1-5-32-544', 'S-1-5-18')) {
+            $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+            & $icacls $dir /setowner '*S-1-5-32-544' /T /C /L /Q | Out-Null
+            & $icacls $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /L /Q | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw (New-UfwError 'err.stateDir' $dir) }
+            if (Get-ChildItem -LiteralPath $dir -Force) { & $icacls "$dir\*" /reset /T /C /L /Q | Out-Null }
+        }
+    }
+    return $true
+}
+
 function Write-UfwAudit([string]$Action, [string]$Result) {
     if ($script:DryRun) { return }
     try {
+        if (-not (Initialize-UfwStateDir)) { return }
         $dir = Join-Path (Get-UfwStateDir) 'logs'
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
         $line = '{0:yyyy-MM-dd HH:mm:ss} | {1} | {2} | {3}' -f (Get-Date), ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name), $Action, $Result
         Add-Content -LiteralPath (Join-Path $dir 'ufw-audit.log') -Value $line -Encoding UTF8
     } catch {
-        Write-Host "[WARN] Could not write audit log: $($_.Exception.Message)" -ForegroundColor DarkYellow
+        Write-UfwWarning (Get-UfwText 'warn.auditLog' $_.Exception.Message)
     }
 }
 
 function Confirm-UfwAction([string]$Prompt) {
     if ($script:Force -or $script:DryRun) { return $true }
     if ([Console]::IsInputRedirected) {
-        throw 'Confirmation required but no interactive input is available. Re-run with --force.'
+        throw (New-UfwError 'err.confirmRequired')
     }
-    $answer = Read-Host "$Prompt Proceed with operation (y|n)?"
-    return ($answer -match '^(y|yes)$')
+    $answer = Read-Host "$Prompt $(Get-UfwText 'confirm.suffix')"
+    return ($answer -match '^(y|yes|j|ja)$')
 }
 
 function Get-UfwHash([string]$Text) {
@@ -182,27 +226,27 @@ function ConvertTo-UfwPortSpec([string]$Text) {
     $suggested = New-Object System.Collections.Generic.HashSet[string]
     foreach ($raw in ($Text -split ',')) {
         $part = $raw.Trim().ToLowerInvariant()
-        if (-not $part) { throw "Empty port in list '$Text'." }
+        if (-not $part) { throw (New-UfwError 'err.portEmpty' $Text) }
         if ($script:Services.ContainsKey($part)) {
             $svc = $script:Services[$part]
             $ports.Add([string]$svc.Port)
             [void]$suggested.Add([string]$svc.Proto)
         } elseif ($part -match '^\d+$') {
             $n = [long]$part
-            if ($n -lt 1 -or $n -gt 65535) { throw "Port out of range: '$part' (valid: 1-65535)." }
+            if ($n -lt 1 -or $n -gt 65535) { throw (New-UfwError 'err.portRange' $part) }
             $ports.Add([string]$n)
         } elseif ($part -match '^(\d+)[-:](\d+)$') {
             $a = [long]$Matches[1]
             $b = [long]$Matches[2]
-            if ($a -lt 1 -or $b -gt 65535 -or $a -gt $b) { throw "Invalid port range: '$part'." }
+            if ($a -lt 1 -or $b -gt 65535 -or $a -gt $b) { throw (New-UfwError 'err.portRangeInvalid' $part) }
             $ports.Add("$a-$b")
         } else {
-            throw "Invalid port or service name: '$part'."
+            throw (New-UfwError 'err.portName' $part)
         }
     }
     $proto = ''
     if ($suggested.Count -gt 1) {
-        throw "Service list '$Text' mixes protocols. Add an explicit protocol, e.g. /tcp or /udp."
+        throw (New-UfwError 'err.mixedServices' $Text)
     }
     if ($suggested.Count -eq 1) {
         $single = @($suggested)[0]
@@ -230,12 +274,12 @@ function ConvertTo-UfwProtocol([string]$Text) {
         if ([int]$p -eq 17) { return 'UDP' }
         return [string][int]$p
     }
-    throw "Unsupported protocol: '$Text'. Use tcp, udp, icmp, icmpv6, ah, esp, gre or a number 0-255."
+    throw (New-UfwError 'err.protocol' $Text)
 }
 
 function ConvertTo-UfwAddressList([string]$Text) {
     $items = @($Text -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    if ($items.Count -eq 0) { throw 'Empty address.' }
+    if ($items.Count -eq 0) { throw (New-UfwError 'err.addressEmpty') }
     $out = @()
     foreach ($item in $items) {
         $low = $item.ToLowerInvariant()
@@ -248,20 +292,38 @@ function ConvertTo-UfwAddressList([string]$Text) {
         if ($item -match '^([^/]+)/(\d{1,3})$') {
             $addr = $Matches[1]
             $prefix = [int]$Matches[2]
-            if (-not [System.Net.IPAddress]::TryParse($addr, [ref]$ip)) { throw "Invalid network address: '$item'." }
+            if (-not [System.Net.IPAddress]::TryParse($addr, [ref]$ip)) { throw (New-UfwError 'err.network_address' $item) }
             $max = if ($ip.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) { 128 } else { 32 }
-            if ($prefix -lt 0 -or $prefix -gt $max) { throw "Invalid prefix length in '$item'." }
+            if ($prefix -lt 0 -or $prefix -gt $max) { throw (New-UfwError 'err.prefix' $item) }
         } elseif ($item -match '^([^-]+)-([^-]+)$') {
             $ip1 = $null; $ip2 = $null
             if (-not ([System.Net.IPAddress]::TryParse($Matches[1], [ref]$ip1) -and [System.Net.IPAddress]::TryParse($Matches[2], [ref]$ip2))) {
-                throw "Invalid address range: '$item'."
+                throw (New-UfwError 'err.addressRange' $item)
             }
         } elseif (-not [System.Net.IPAddress]::TryParse($item, [ref]$ip)) {
-            throw "Invalid IP address, CIDR network or range: '$item'."
+            throw (New-UfwError 'err.address' $item)
         }
         $out += $item
     }
     return ,@($out)
+}
+
+function ConvertTo-UfwCidr([string]$Text) {
+    if ($Text -notmatch '^([^/]+)/(.+)$') { return $Text }
+    $address = $Matches[1]
+    $suffix = $Matches[2]
+    $ip = $null
+    if (-not [System.Net.IPAddress]::TryParse($address, [ref]$ip)) { return $Text }
+    if ($suffix -match '^\d+\.\d+\.\d+\.\d+$') {
+        $mask = $null
+        if (-not [System.Net.IPAddress]::TryParse($suffix, [ref]$mask)) { return $Text }
+        $bits = -join ($mask.GetAddressBytes() | ForEach-Object { [Convert]::ToString($_, 2).PadLeft(8, '0') })
+        if ($bits -notmatch '^1*0*$') { return $Text }
+        $suffix = [string]($bits.TrimEnd('0').Length)
+    }
+    $max = if ($ip.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) { '128' } else { '32' }
+    if ($suffix -eq $max) { return $address }
+    return "$address/$suffix"
 }
 
 function ConvertFrom-UfwRuleTokens {
@@ -289,41 +351,41 @@ function ConvertFrom-UfwRuleTokens {
         $next = if ($hasNext) { [string]$Tokens[$i + 1] } else { '' }
 
         if ($low -eq 'insert') {
-            throw "'insert' is not supported on Windows: Windows Firewall rules have no order (block rules always win over allow rules)."
+            throw (New-UfwError 'err.insert')
         } elseif ($low -in @('in', 'incoming')) {
             $rule.Direction = 'Inbound'; $i++
         } elseif ($low -in @('out', 'outgoing')) {
             $rule.Direction = 'Outbound'; $i++
         } elseif ($low -eq 'on') {
-            if (-not $hasNext) { throw "Missing interface name after 'on'." }
+            if (-not $hasNext) { throw (New-UfwError 'err.missingInterface') }
             $rule.Interface = $next; $i += 2
         } elseif ($low -eq 'proto') {
-            if (-not $hasNext) { throw "Missing protocol after 'proto'." }
+            if (-not $hasNext) { throw (New-UfwError 'err.missingProtocol') }
             $rule.Protocol = ConvertTo-UfwProtocol $next; $i += 2
         } elseif ($low -eq 'from') {
-            if (-not $hasNext) { throw "Missing address after 'from'." }
+            if (-not $hasNext) { throw (New-UfwError 'err.missingFrom') }
             $ctx = 'from'
             $rule.FromAddr = @(ConvertTo-UfwAddressList $next); $i += 2
         } elseif ($low -eq 'to') {
-            if (-not $hasNext) { throw "Missing address after 'to'." }
+            if (-not $hasNext) { throw (New-UfwError 'err.missingTo') }
             $ctx = 'to'
             $rule.ToAddr = @(ConvertTo-UfwAddressList $next); $i += 2
         } elseif ($low -eq 'port') {
-            if (-not $hasNext) { throw "Missing port after 'port'." }
+            if (-not $hasNext) { throw (New-UfwError 'err.missingPort') }
             $spec = ConvertTo-UfwPortSpec $next
             if ($ctx -eq 'from') { $rule.FromPort = @($rule.FromPort) + $spec.Ports }
             else { $rule.ToPort = @($rule.ToPort) + $spec.Ports }
             $i += 2
         } elseif ($low -eq 'program') {
-            if (-not $hasNext) { throw "Missing path after 'program'." }
+            if (-not $hasNext) { throw (New-UfwError 'err.missingProgram') }
             $rule.Program = Remove-UfwQuotes $next; $i += 2
         } elseif ($low -eq 'app') {
-            throw "Application profiles (app ...) do not exist on Windows. Use 'program <full path to .exe>' instead."
+            throw (New-UfwError 'err.appProfile')
         } elseif ($low -eq 'comment') {
-            if (-not $hasNext) { throw "Missing text after 'comment'." }
+            if (-not $hasNext) { throw (New-UfwError 'err.missingComment') }
             $rule.Comment = ConvertTo-UfwComment $next; $i += 2
         } elseif ($low -in @('log', 'log-all')) {
-            Write-Host "[WARN] Per-rule logging is not supported on Windows; use 'ufw logging' instead. Ignored '$tok'." -ForegroundColor DarkYellow
+            Write-UfwWarning (Get-UfwText 'warn.ruleLog' $tok)
             $i++
         } elseif ($low -eq 'any') {
             $i++
@@ -335,7 +397,7 @@ function ConvertFrom-UfwRuleTokens {
             $spec = ConvertTo-UfwPortSpec $portText
             if ($suffix) {
                 $suffixProto = ConvertTo-UfwProtocol $suffix
-                if ($suffixProto -notin @('TCP', 'UDP')) { throw "Port suffix must be /tcp or /udp, got '/$suffix'." }
+                if ($suffixProto -notin @('TCP', 'UDP')) { throw (New-UfwError 'err.portSuffix' $suffix) }
                 $rule.Protocol = $suffixProto
             } elseif (-not $rule.Protocol -and $spec.Suggested) {
                 $rule.Protocol = $spec.Suggested
@@ -343,18 +405,18 @@ function ConvertFrom-UfwRuleTokens {
             $rule.ToPort = @($rule.ToPort) + $spec.Ports
             $i++
         } else {
-            throw "Unknown rule element: '$tok'."
+            throw (New-UfwError 'err.unknownToken' $tok)
         }
     }
 
     if (-not $rule.Direction) { $rule.Direction = 'Inbound' }
     $hasPorts = (@($rule.FromPort).Count + @($rule.ToPort).Count) -gt 0
     if ($hasPorts -and $rule.Protocol -and $rule.Protocol -notin @('TCP', 'UDP')) {
-        throw 'Ports can only be used with tcp or udp.'
+        throw (New-UfwError 'err.portsProtocol')
     }
     if (-not $hasPorts -and -not $rule.Protocol -and @($rule.FromAddr).Count -eq 0 -and @($rule.ToAddr).Count -eq 0 `
         -and -not $rule.Interface -and -not $rule.Program) {
-        throw 'Incomplete rule. Example: ufw allow 80/tcp'
+        throw (New-UfwError 'err.incompleteRule')
     }
     return $rule
 }
@@ -435,9 +497,9 @@ function Get-UfwRuleKey {
         "dir=$($Direction.ToLowerInvariant())",
         "act=$($Action.ToLowerInvariant())",
         "proto=$proto",
-        "la=$(Join-UfwKeyList $LocalAddress)",
+        "la=$(Join-UfwKeyList @($LocalAddress | ForEach-Object { ConvertTo-UfwCidr ([string]$_) }))",
         "lp=$(Join-UfwKeyList $LocalPort)",
-        "ra=$(Join-UfwKeyList $RemoteAddress)",
+        "ra=$(Join-UfwKeyList @($RemoteAddress | ForEach-Object { ConvertTo-UfwCidr ([string]$_) }))",
         "rp=$(Join-UfwKeyList $RemotePort)",
         "if=$(Join-UfwKeyList @($Interface))",
         "prog=$(if ($Program) { $Program.ToLowerInvariant() } else { 'any' })"
@@ -478,8 +540,8 @@ function Get-UfwRuleEntries {
         $protocol   = Get-UfwCleanScalar $pf.Protocol
         $localPort  = Get-UfwCleanList $pf.LocalPort
         $remotePort = Get-UfwCleanList $pf.RemotePort
-        $localAddr  = Get-UfwCleanList $af.LocalAddress
-        $remoteAddr = Get-UfwCleanList $af.RemoteAddress
+        $localAddr  = @(Get-UfwCleanList $af.LocalAddress | ForEach-Object { ConvertTo-UfwCidr $_ })
+        $remoteAddr = @(Get-UfwCleanList $af.RemoteAddress | ForEach-Object { ConvertTo-UfwCidr $_ })
         $iface      = (Get-UfwCleanList $fi.InterfaceAlias) -join ','
         $program    = Get-UfwCleanScalar $ap.Program
 
@@ -506,13 +568,14 @@ function Get-UfwRuleEntries {
             ToPort    = $toPort
             Interface = $iface
             Program   = $program
-            Comment   = ''
+            Comment   = $(if ([string]$rule.Description -match "comment '([^']*)'$") { $Matches[1] } else { '' })
         }
         $list.Add([pscustomobject]@{
             Name  = [string]$rule.Name
             Rule  = $rule
             Key   = $key
             Shape = $shape
+            Enabled = ([string]$rule.Enabled -ne 'False')
         })
     }
     return @($list | Sort-Object -Property Name)
@@ -594,29 +657,53 @@ function Get-UfwNextSequence($entries) {
 function Assert-UfwInterface([string]$Alias) {
     $names = @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
     if ($names -notcontains $Alias) {
-        throw "Interface '$Alias' not found. Available: $($names -join ', ')"
+        throw (New-UfwError 'err.interface' $Alias ($names -join ', '))
     }
 }
 
 function Assert-UfwProgram([string]$Path) {
     if ($Path -notmatch '^[A-Za-z]:\\') {
-        throw "Program path must be absolute, e.g. 'C:\Program Files\App\app.exe'."
+        throw (New-UfwError 'err.programPath')
     }
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-        throw "Program not found: $Path"
+        throw (New-UfwError 'err.programMissing' $Path)
+    }
+}
+
+function New-UfwFirewallRule {
+    param($Rule, [int]$Sequence, [bool]$Enabled = $true)
+    $text = Format-UfwShapeText $Rule
+    $w = Get-UfwWindowsView $Rule
+    $splat = @{
+        Name        = '{0}{1:D5}-{2}' -f $script:RulePrefix, $Sequence, (Get-UfwHash (Get-UfwExpandedKey $Rule))
+        DisplayName = "UFW: $text"
+        Description = "UFW rule: $text"
+        Group       = $script:RuleGroup
+        Direction   = $Rule.Direction
+        Action      = $Rule.Action
+        Enabled     = $(if ($Enabled) { 'True' } else { 'False' })
+    }
+    if ($Rule.Protocol -ne 'Any') { $splat['Protocol'] = $Rule.Protocol }
+    if ($w.LocalPort.Count -gt 0) { $splat['LocalPort'] = $w.LocalPort }
+    if ($w.RemotePort.Count -gt 0) { $splat['RemotePort'] = $w.RemotePort }
+    if ($w.LocalAddress.Count -gt 0) { $splat['LocalAddress'] = $w.LocalAddress }
+    if ($w.RemoteAddress.Count -gt 0) { $splat['RemoteAddress'] = $w.RemoteAddress }
+    if ($Rule.Interface) { $splat['InterfaceAlias'] = $Rule.Interface }
+    if ($Rule.Program) { $splat['Program'] = $Rule.Program }
+
+    try {
+        New-NetFirewallRule @splat | Out-Null
+    } catch {
+        throw (New-UfwError 'err.addFailed' $text $_.Exception.Message)
     }
 }
 
 function Invoke-UfwRuleAdd([string]$Verb, [string[]]$Arguments) {
-    if ($Arguments.Count -eq 0) {
-        throw "Usage: ufw $Verb [in|out] [on IF] [proto P] [from SRC [port P]] [to DST [port P]] [comment TEXT] | ufw $Verb <port>[/proto] | ufw $Verb <service>"
-    }
+    if ($Arguments.Count -eq 0) { throw (New-UfwError 'err.ruleUsage' $Verb) }
     $rule = ConvertFrom-UfwRuleTokens -Verb $Verb -Tokens $Arguments
     if ($rule.Interface) { Assert-UfwInterface $rule.Interface }
     if ($rule.Program) { Assert-UfwProgram $rule.Program }
-    if ($Verb -eq 'reject') {
-        Write-Host '[NOTE] Windows Firewall has no REJECT action; the rule drops packets silently (same as deny).' -ForegroundColor DarkYellow
-    }
+    if ($Verb -eq 'reject') { Write-UfwWarning (Get-UfwText 'note.reject') 'NOTE' }
 
     $expanded = Expand-UfwRule $rule
     $entries = @(Get-UfwRuleEntries)
@@ -629,44 +716,19 @@ function Invoke-UfwRuleAdd([string]$Verb, [string[]]$Arguments) {
         $key = Get-UfwExpandedKey $x
         $text = Format-UfwShapeText $x
         if ($keys -contains $key) {
-            Write-Host "Skipping adding existing rule: $text" -ForegroundColor DarkGray
+            Write-UfwLine "$(Get-UfwText 'rule.skipped'): $text" 'muted'
             continue
         }
-        $w = Get-UfwWindowsView $x
-        $name = '{0}{1:D5}-{2}' -f $script:RulePrefix, $seq, (Get-UfwHash $key)
-        $color = if ($x.Action -eq 'Allow') { 'Green' } else { 'Magenta' }
-
+        $color = if ($x.Action -eq 'Allow') { 'ok' } else { 'deny' }
         if ($script:DryRun) {
-            Write-Host "[dry-run] Rule would be added: $text" -ForegroundColor $color
+            Write-UfwLine "[dry-run] $(Get-UfwText 'rule.wouldAdd'): $text" $color
             continue
         }
-
-        $splat = @{
-            Name        = $name
-            DisplayName = "UFW: $text"
-            Description = "UFW rule: $text"
-            Group       = $script:RuleGroup
-            Direction   = $x.Direction
-            Action      = $x.Action
-            Enabled     = 'True'
-        }
-        if ($x.Protocol -ne 'Any') { $splat['Protocol'] = $x.Protocol }
-        if ($w.LocalPort.Count -gt 0) { $splat['LocalPort'] = $w.LocalPort }
-        if ($w.RemotePort.Count -gt 0) { $splat['RemotePort'] = $w.RemotePort }
-        if ($w.LocalAddress.Count -gt 0) { $splat['LocalAddress'] = $w.LocalAddress }
-        if ($w.RemoteAddress.Count -gt 0) { $splat['RemoteAddress'] = $w.RemoteAddress }
-        if ($x.Interface) { $splat['InterfaceAlias'] = $x.Interface }
-        if ($x.Program) { $splat['Program'] = $x.Program }
-
-        try {
-            New-NetFirewallRule @splat | Out-Null
-            Write-Host "Rule added: $text" -ForegroundColor $color
-            $keys.Add($key)
-            $seq++
-            $added++
-        } catch {
-            throw "Failed to add rule '$text': $($_.Exception.Message)"
-        }
+        New-UfwFirewallRule -Rule $x -Sequence $seq
+        Write-UfwLine "$(Get-UfwText 'rule.added'): $text" $color
+        $keys.Add($key)
+        $seq++
+        $added++
     }
 
     Write-UfwAudit "$Verb $($Arguments -join ' ')" "OK ($added added)"
@@ -675,16 +737,16 @@ function Invoke-UfwRuleAdd([string]$Verb, [string[]]$Arguments) {
 
 function Remove-UfwEntry($entry) {
     if ($script:DryRun) {
-        Write-Host "[dry-run] Rule would be deleted: $(Format-UfwShapeText $entry.Shape)" -ForegroundColor Yellow
+        Write-UfwLine "[dry-run] $(Get-UfwText 'rule.wouldDelete'): $(Format-UfwShapeText $entry.Shape)" 'warn'
         return
     }
     $entry.Rule | Remove-NetFirewallRule
-    Write-Host "Rule deleted: $(Format-UfwShapeText $entry.Shape)" -ForegroundColor Yellow
+    Write-UfwLine "$(Get-UfwText 'rule.deleted'): $(Format-UfwShapeText $entry.Shape)" 'warn'
 }
 
 function Invoke-UfwDelete([string[]]$Arguments) {
     if ($Arguments.Count -eq 0) {
-        throw 'Usage: ufw delete <number> | ufw delete [allow|deny|reject] <rule>'
+        throw (New-UfwError 'err.deleteUsage')
     }
     $entries = @(Get-UfwRuleEntries)
 
@@ -696,18 +758,20 @@ function Invoke-UfwDelete([string[]]$Arguments) {
             $portText = [string]$n
             $portTargets = @($entries | Where-Object { @($_.Shape.ToPort) -contains $portText })
             if ($portTargets.Count -eq 0) {
-                Write-Host 'Could not delete non-existent rule.' -ForegroundColor DarkYellow
+                Write-UfwLine (Get-UfwText 'rule.notFound') 'warn'
                 return 1
             }
-            if (-not (Confirm-UfwAction "Deleting $($portTargets.Count) rule(s) for port $portText.")) { Write-Host 'Aborted.' -ForegroundColor DarkGray; return 0 }
+            if (-not (Confirm-UfwAction (Get-UfwText 'delete.confirmPort' $portTargets.Count $portText))) { Write-UfwLine (Get-UfwText 'aborted') 'muted'; return 0 }
+            if (-not $script:DryRun) { [void](New-UfwAutoBackup) }
             foreach ($t in $portTargets) { Remove-UfwEntry $t }
             Write-UfwAudit "delete $portText" 'OK'
             return 0
         }
-        if ($entries.Count -eq 0) { throw 'No UFW rules found.' }
-        if ($n -lt 1 -or $n -gt $entries.Count) { throw "Invalid rule number $n. Valid range is 1 to $($entries.Count) (or a port 1-65535)." }
+        if ($entries.Count -eq 0) { throw (New-UfwError 'err.noRules') }
+        if ($n -lt 1 -or $n -gt $entries.Count) { throw (New-UfwError 'err.ruleNumber' $n $entries.Count) }
         $target = $entries[[int]$n - 1]
-        if (-not (Confirm-UfwAction "Deleting: $(Format-UfwShapeText $target.Shape)")) { Write-Host 'Aborted.' -ForegroundColor DarkGray; return 0 }
+        if (-not (Confirm-UfwAction (Get-UfwText 'delete.confirm' (Format-UfwShapeText $target.Shape)))) { Write-UfwLine (Get-UfwText 'aborted') 'muted'; return 0 }
+        if (-not $script:DryRun) { [void](New-UfwAutoBackup) }
         Remove-UfwEntry $target
         Write-UfwAudit "delete $n" 'OK'
         return 0
@@ -715,7 +779,7 @@ function Invoke-UfwDelete([string[]]$Arguments) {
 
     $verb = $Arguments[0].ToLowerInvariant()
     if ($verb -notin @('allow', 'deny', 'reject')) {
-        throw 'Deleting by rule needs an action: ufw delete allow|deny|reject <rule>'
+        throw (New-UfwError 'err.deleteAction')
     }
     $rest = if ($Arguments.Count -gt 1) { @($Arguments[1..($Arguments.Count - 1)]) } else { @() }
     $rule = ConvertFrom-UfwRuleTokens -Verb $verb -Tokens $rest
@@ -724,11 +788,12 @@ function Invoke-UfwDelete([string[]]$Arguments) {
     $targets = @($entries | Where-Object { $wanted -contains $_.Key })
 
     if ($targets.Count -eq 0) {
-        Write-Host 'Could not delete non-existent rule.' -ForegroundColor DarkYellow
+        Write-UfwLine (Get-UfwText 'rule.notFound') 'warn'
         return 1
     }
     $text = Format-UfwShapeText $targets[0].Shape
-    if (-not (Confirm-UfwAction "Deleting: $text")) { Write-Host 'Aborted.' -ForegroundColor DarkGray; return 0 }
+    if (-not (Confirm-UfwAction (Get-UfwText 'delete.confirm' $text))) { Write-UfwLine (Get-UfwText 'aborted') 'muted'; return 0 }
+    if (-not $script:DryRun) { [void](New-UfwAutoBackup) }
     foreach ($t in $targets) { Remove-UfwEntry $t }
     Write-UfwAudit "delete $verb $($rest -join ' ')" 'OK'
     return 0
@@ -767,30 +832,50 @@ function Get-UfwProfileSummary {
     }
 }
 
+function Get-UfwStatusData {
+    $summary = Get-UfwProfileSummary
+    $number = 0
+    $rules = @(foreach ($e in @(Get-UfwRuleEntries)) {
+        $number++
+        $data = ConvertTo-UfwBackupRule $e
+        foreach ($field in @('interface', 'program', 'comment')) { if (-not $data[$field]) { $data[$field] = $null } }
+        $data.Insert(0, 'number', $number)
+        $data['command'] = 'ufw ' + (Format-UfwShapeText $e.Shape)
+        $data
+    })
+    return [ordered]@{
+        active   = [bool]$summary.Enabled
+        logging  = $summary.Logging
+        defaults = [ordered]@{ incoming = $summary.Inbound; outgoing = $summary.Outbound; routed = 'disabled' }
+        rules    = $rules
+    }
+}
+
 function Show-UfwStatus([string[]]$Options) {
+    if ($script:Json) {
+        Write-UfwJson 'status' (Get-UfwStatusData)
+        return
+    }
     $verbose = $Options -contains 'verbose'
     $numbered = $Options -contains 'numbered'
     $summary = Get-UfwProfileSummary
 
-    if ($summary.Enabled) {
-        Write-Host 'Status: ' -NoNewline; Write-Host 'active' -ForegroundColor Green
-    } else {
-        Write-Host 'Status: ' -NoNewline; Write-Host 'inactive' -ForegroundColor Red
-    }
+    Write-UfwLine "$(Get-UfwText 'status.label'): " -NoNewline
+    if ($summary.Enabled) { Write-UfwLine (Get-UfwText 'status.active') 'ok' }
+    else { Write-UfwLine (Get-UfwText 'status.inactive') 'err' }
     if ($verbose) {
         $logText = if ($summary.Logging -eq 'off') { 'off' } else { "on ($($summary.Logging))" }
-        Write-Host "Logging: $logText"
-        Write-Host "Default: $($summary.Inbound) (incoming), $($summary.Outbound) (outgoing), disabled (routed)"
+        Write-UfwLine "$(Get-UfwText 'status.logging'): $logText"
+        Write-UfwLine (Get-UfwText 'status.defaults' $summary.Inbound $summary.Outbound)
     }
 
     $entries = @(Get-UfwRuleEntries)
+    Write-UfwLine ''
     if ($entries.Count -eq 0) {
-        Write-Host ''
-        Write-Host 'No rules configured.' -ForegroundColor DarkGray
+        Write-UfwLine (Get-UfwText 'status.noRules') 'muted'
         return
     }
 
-    Write-Host ''
     $rows = New-Object System.Collections.Generic.List[object]
     $idx = 0
     foreach ($e in $entries) {
@@ -802,21 +887,37 @@ function Show-UfwStatus([string[]]$Options) {
         $from = Format-UfwEndpoint -Addr $s.FromAddr -Port $s.FromPort -Protocol ''
         $dir = if ($s.Direction -eq 'Outbound') { 'OUT' } else { 'IN' }
         $act = if ($s.Action -eq 'Allow') { 'ALLOW' } else { 'DENY' }
-        $rows.Add([pscustomobject]@{ Index = $idx; To = $to; Action = "$act $dir"; From = $from; Color = $(if ($act -eq 'ALLOW') { 'Green' } else { 'Magenta' }) })
+        if ($e.Enabled -eq $false) { $from += " ($(Get-UfwText 'status.ruleDisabled'))" }
+        $rows.Add([pscustomobject]@{ Index = $idx; To = $to; Action = "$act $dir"; From = $from; Color = $(if ($act -eq 'ALLOW') { 'ok' } else { 'deny' }) })
     }
 
-    if ($numbered) {
-        Write-Host ('     {0,-30} {1,-12} {2}' -f 'To', 'Action', 'From')
-        Write-Host ('     {0,-30} {1,-12} {2}' -f '--', '------', '----')
-    } else {
-        Write-Host ('{0,-30} {1,-12} {2}' -f 'To', 'Action', 'From')
-        Write-Host ('{0,-30} {1,-12} {2}' -f '--', '------', '----')
+    $headTo = Get-UfwText 'status.to'
+    $headAction = Get-UfwText 'status.action'
+    $headFrom = Get-UfwText 'status.from'
+    $toWidth = [Math]::Max(26, [int](($rows | ForEach-Object { $_.To.Length } | Measure-Object -Maximum).Maximum) + 2)
+    $fromWidth = [Math]::Max($headFrom.Length, [int](($rows | ForEach-Object { $_.From.Length } | Measure-Object -Maximum).Maximum))
+    $indent = if ($numbered) { '     ' } else { '' }
+    $total = $indent.Length + $toWidth + 13 + $fromWidth
+
+    if ($total -gt (Get-UfwWidth)) {
+        # Narrow terminal: two lines per rule instead of wrapped columns.
+        foreach ($r in $rows) {
+            $prefix = if ($numbered) { '[{0,2}] ' -f $r.Index } else { '' }
+            Write-UfwLine ($prefix + $r.To)
+            Write-UfwLine "$indent  $($r.Action.PadRight(10))" $r.Color -NoNewline
+            Write-UfwLine "$headFrom $($r.From)"
+        }
+        return
     }
+
+    $format = "{0,-$toWidth} {1,-11} {2}"
+    Write-UfwLine ($indent + ($format -f $headTo, $headAction, $headFrom))
+    Write-UfwLine ($indent + (Get-UfwRuler ($total - $indent.Length))) 'muted'
     foreach ($r in $rows) {
         $prefix = if ($numbered) { '[{0,2}] ' -f $r.Index } else { '' }
-        Write-Host ($prefix + ('{0,-30} ' -f $r.To)) -NoNewline
-        Write-Host ('{0,-12} ' -f $r.Action) -ForegroundColor $r.Color -NoNewline
-        Write-Host $r.From
+        Write-UfwLine ($prefix + $r.To.PadRight($toWidth) + ' ') -NoNewline
+        Write-UfwLine ($r.Action.PadRight(11) + ' ') $r.Color -NoNewline
+        Write-UfwLine $r.From
     }
 }
 
@@ -830,17 +931,17 @@ function Invoke-UfwEnable {
     }
     $summary = Get-UfwProfileSummary
     if ($sessionPort -gt 0 -and $summary.Inbound -ne 'allow' -and -not (Test-UfwInboundPortAllowed $sessionPort)) {
-        Write-Host "[WARN] Your current session uses TCP port $sessionPort and no enabled allow rule covers it. Enabling UFW may lock you out." -ForegroundColor Yellow
-        Write-Host "       Add the rule first, e.g.: ufw allow $sessionPort/tcp" -ForegroundColor Yellow
+        Write-UfwWarning (Get-UfwText 'warn.lockout' $sessionPort)
+        Write-UfwLine "       $(Get-UfwText 'warn.lockoutHint' $sessionPort)" 'warn'
     }
-    if (-not (Confirm-UfwAction 'Command may disrupt existing remote connections.')) {
-        Write-Host 'Aborted.' -ForegroundColor DarkGray
+    if (-not (Confirm-UfwAction (Get-UfwText 'enable.confirm'))) {
+        Write-UfwLine (Get-UfwText 'aborted') 'muted'
         return 0
     }
-    if ($script:DryRun) { Write-Host '[dry-run] Firewall would be enabled.' -ForegroundColor Yellow; return 0 }
+    if ($script:DryRun) { Write-UfwLine "[dry-run] $(Get-UfwText 'enable.dryRun')" 'warn'; return 0 }
     Set-NetFirewallProfile -Profile $script:ProfileNames -Enabled True
     Write-UfwAudit 'enable' 'OK'
-    Write-Host 'Firewall is active and enabled on system startup.' -ForegroundColor Green
+    Write-UfwLine (Get-UfwText 'enable.done') 'ok'
     return 0
 }
 
@@ -863,54 +964,54 @@ function Test-UfwInboundPortAllowed([int]$Port) {
 }
 
 function Invoke-UfwDisable {
-    if ($script:DryRun) { Write-Host '[dry-run] Firewall would be disabled.' -ForegroundColor Yellow; return 0 }
+    if ($script:DryRun) { Write-UfwLine "[dry-run] $(Get-UfwText 'disable.dryRun')" 'warn'; return 0 }
     Set-NetFirewallProfile -Profile $script:ProfileNames -Enabled False
     Write-UfwAudit 'disable' 'OK'
-    Write-Host 'Firewall stopped and disabled on system startup.' -ForegroundColor Red
+    Write-UfwLine (Get-UfwText 'disable.done') 'err'
     return 0
 }
 
 function Invoke-UfwReset {
-    if (-not (Confirm-UfwAction 'Resetting all rules to installed defaults.')) {
-        Write-Host 'Aborted.' -ForegroundColor DarkGray
+    if (-not (Confirm-UfwAction (Get-UfwText 'reset.confirm'))) {
+        Write-UfwLine (Get-UfwText 'aborted') 'muted'
         return 0
     }
     $entries = @(Get-UfwRuleEntries)
     if ($script:DryRun) {
-        Write-Host "[dry-run] Would delete $($entries.Count) UFW rule(s) and disable the firewall." -ForegroundColor Yellow
+        Write-UfwLine "[dry-run] $(Get-UfwText 'reset.dryRun' $entries.Count)" 'warn'
         return 0
     }
+    if (-not (New-UfwAutoBackup) -and -not $script:Force) { throw (New-UfwError 'err.backupRequired') }
     foreach ($e in $entries) { $e.Rule | Remove-NetFirewallRule }
     Set-NetFirewallProfile -Profile $script:ProfileNames -Enabled False -DefaultInboundAction Block -DefaultOutboundAction Allow
     Write-UfwAudit 'reset' "OK ($($entries.Count) rules removed)"
-    Write-Host "All UFW rules deleted ($($entries.Count)). Defaults: deny (incoming), allow (outgoing); firewall disabled." -ForegroundColor Yellow
+    Write-UfwLine (Get-UfwText 'reset.done' $entries.Count) 'warn'
     return 0
 }
 
 function Invoke-UfwDefault([string[]]$Arguments) {
-    $usage = 'Usage: ufw default allow|deny|reject incoming|outgoing'
-    if ($Arguments.Count -lt 2) { throw $usage }
+    if ($Arguments.Count -lt 2) { throw (New-UfwError 'err.defaultUsage') }
     $policy = $Arguments[0].ToLowerInvariant()
     $dirArg = $Arguments[1].ToLowerInvariant()
     if ($policy -eq 'routed' -or $dirArg -eq 'routed') {
-        throw 'Routed (forwarding) policy is not managed by UFW for Windows.'
+        throw (New-UfwError 'err.routed')
     }
     $action = switch ($policy) {
         'allow'  { 'Allow' }
         'deny'   { 'Block' }
         'reject' { 'Block' }
-        default  { throw $usage }
+        default  { throw (New-UfwError 'err.defaultUsage') }
     }
     if ($policy -eq 'reject') {
-        Write-Host '[NOTE] Windows Firewall has no REJECT action; using deny (silent drop).' -ForegroundColor DarkYellow
+        Write-UfwWarning (Get-UfwText 'note.rejectDefault') 'NOTE'
     }
     $direction = switch ($dirArg) {
         { $_ -in @('incoming', 'in') }  { 'Inbound' }
         { $_ -in @('outgoing', 'out') } { 'Outbound' }
-        default { throw $usage }
+        default { throw (New-UfwError 'err.defaultUsage') }
     }
     if ($script:DryRun) {
-        Write-Host "[dry-run] Default $dirArg policy would be set to '$policy'." -ForegroundColor Yellow
+        Write-UfwLine "[dry-run] $(Get-UfwText 'default.dryRun' $dirArg $policy)" 'warn'
         return 0
     }
     if ($direction -eq 'Inbound') {
@@ -919,12 +1020,12 @@ function Invoke-UfwDefault([string[]]$Arguments) {
         Set-NetFirewallProfile -Profile $script:ProfileNames -DefaultOutboundAction $action
     }
     Write-UfwAudit "default $policy $dirArg" 'OK'
-    Write-Host "Default $dirArg policy changed to '$policy'" -ForegroundColor Green
+    Write-UfwLine (Get-UfwText 'default.done' $dirArg $policy) 'ok'
     return 0
 }
 
 function Invoke-UfwLogging([string[]]$Arguments) {
-    if ($Arguments.Count -lt 1) { throw 'Usage: ufw logging on|off|low|medium|high|full' }
+    if ($Arguments.Count -lt 1) { throw (New-UfwError 'err.loggingUsage') }
     $level = $Arguments[0].ToLowerInvariant()
     switch ($level) {
         'off'    { $blocked = 'False'; $allowed = 'False'; $size = 4096 }
@@ -933,15 +1034,16 @@ function Invoke-UfwLogging([string[]]$Arguments) {
         'medium' { $blocked = 'True';  $allowed = 'True';  $size = 4096 }
         'high'   { $blocked = 'True';  $allowed = 'True';  $size = 16384 }
         'full'   { $blocked = 'True';  $allowed = 'True';  $size = 32767 }
-        default  { throw 'Usage: ufw logging on|off|low|medium|high|full' }
+        default  { throw (New-UfwError 'err.loggingUsage') }
     }
     if ($script:DryRun) {
-        Write-Host "[dry-run] Logging would be set to '$level'." -ForegroundColor Yellow
+        Write-UfwLine "[dry-run] $(Get-UfwText 'logging.dryRun' $level)" 'warn'
         return 0
     }
     Set-NetFirewallProfile -Profile $script:ProfileNames -LogBlocked $blocked -LogAllowed $allowed -LogMaxSizeKilobytes $size
     Write-UfwAudit "logging $level" 'OK'
-    Write-Host "Logging: $(if ($level -eq 'off') { 'disabled' } else { "enabled ($level)" })" -ForegroundColor Green
+    if ($level -eq 'off') { Write-UfwLine (Get-UfwText 'logging.off') 'ok' }
+    else { Write-UfwLine (Get-UfwText 'logging.on' $level) 'ok' }
     return 0
 }
 
@@ -949,7 +1051,9 @@ function Invoke-UfwShow([string[]]$Arguments) {
     $what = if ($Arguments.Count -gt 0) { $Arguments[0].ToLowerInvariant() } else { '' }
     switch ($what) {
         'added' {
-            foreach ($e in @(Get-UfwRuleEntries)) { Write-Host ('ufw ' + (Format-UfwShapeText $e.Shape)) }
+            $lines = @(Get-UfwRuleEntries | ForEach-Object { 'ufw ' + (Format-UfwShapeText $_.Shape) })
+            if ($script:Json) { Write-UfwJson 'show added' ([ordered]@{ commands = $lines }) }
+            else { foreach ($line in $lines) { Write-UfwLine $line } }
         }
         'listening' {
             $tcp = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | ForEach-Object {
@@ -958,79 +1062,137 @@ function Invoke-UfwShow([string[]]$Arguments) {
             $udp = @(Get-NetUDPEndpoint -ErrorAction SilentlyContinue | ForEach-Object {
                 [pscustomobject]@{ Proto = 'UDP'; Address = $_.LocalAddress; Port = $_.LocalPort; PID = $_.OwningProcess }
             })
-            $all = @($tcp + $udp | Sort-Object -Property Port, Proto)
-            foreach ($row in $all) {
-                $proc = (Get-Process -Id $row.PID -ErrorAction SilentlyContinue).ProcessName
-                Write-Host ('{0,-4} {1,-40} {2,6}  {3}' -f $row.Proto, $row.Address, $row.Port, $proc)
-            }
+            $endpoints = @(foreach ($row in @($tcp + $udp | Sort-Object -Property Port, Proto)) {
+                [ordered]@{
+                    protocol  = $row.Proto.ToLowerInvariant()
+                    address   = [string]$row.Address
+                    port      = [int]$row.Port
+                    processId = [int]$row.PID
+                    process   = [string](Get-Process -Id $row.PID -ErrorAction SilentlyContinue).ProcessName
+                }
+            })
+            if ($script:Json) { Write-UfwJson 'show listening' ([ordered]@{ endpoints = $endpoints }) }
+            else { foreach ($x in $endpoints) { Write-UfwLine ('{0,-4} {1,-40} {2,6}  {3}' -f $x.protocol.ToUpperInvariant(), $x.address, $x.port, $x.process) } }
         }
         'raw' {
-            Get-NetFirewallRule -Name ($script:RulePrefix + '*') -ErrorAction SilentlyContinue |
-                Format-List Name, DisplayName, Group, Direction, Action, Enabled, Description | Out-Host
+            $rules = @(Get-NetFirewallRule -Name ($script:RulePrefix + '*') -ErrorAction SilentlyContinue)
+            if ($script:Json) {
+                $data = @(foreach ($r in $rules) {
+                    [ordered]@{
+                        name = [string]$r.Name; displayName = [string]$r.DisplayName; group = [string]$r.Group
+                        direction = [string]$r.Direction; action = [string]$r.Action
+                        enabled = ([string]$r.Enabled -eq 'True'); description = [string]$r.Description
+                    }
+                })
+                Write-UfwJson 'show raw' ([ordered]@{ rules = $data })
+            } else {
+                $rules | Format-List Name, DisplayName, Group, Direction, Action, Enabled, Description | Out-Host
+            }
         }
         default {
-            throw 'Usage: ufw show added|listening|raw'
+            throw (New-UfwError 'err.showUsage')
         }
     }
     return 0
 }
 
 function Invoke-UfwAppCommand {
-    Write-Host 'Application profiles (ufw app ...) do not exist on Windows.' -ForegroundColor Yellow
-    Write-Host 'Use: ufw allow program "C:\path\to\app.exe"  (rules are bound to the program executable).' -ForegroundColor DarkGray
+    Write-UfwLine (Get-UfwText 'app.unsupported') 'warn'
+    Write-UfwLine (Get-UfwText 'app.hint') 'muted'
     return 0
 }
 
+function Show-UfwVersion {
+    $info = $script:InstallInfo
+    if ($script:Json) {
+        Write-UfwJson 'version' ([ordered]@{
+            version       = $script:UfwVersion
+            backend       = 'Windows Defender Firewall'
+            installMode   = $info.InstallMode
+            installSource = (Get-UfwInstallSource)
+            powershell    = $PSVersionTable.PSVersion.ToString()
+        })
+        return
+    }
+    Write-UfwLine "ufw (UFW for Windows) $script:UfwVersion"
+    Write-UfwLine (Get-UfwText 'version.backend') 'muted'
+}
+
+function Write-UfwHelpRows($Rows) {
+    $narrow = (Get-UfwWidth) -lt 84
+    foreach ($row in $Rows) {
+        if ($narrow) {
+            Write-UfwLine "  $($row[0])"
+            Write-UfwLine "      $(Get-UfwText $row[1])" 'muted'
+        } else {
+            Write-UfwLine ('  {0,-38}' -f $row[0]) -NoNewline
+            Write-UfwLine (Get-UfwText $row[1]) 'muted'
+        }
+    }
+}
+
 function Show-UfwHelp {
-    Write-Host "UFW for Windows Server (version $script:UfwVersion)" -ForegroundColor Cyan
-    Write-Host ''
-    Write-Host 'Usage: ufw [--dry-run] [--force] <command> [arguments]' -ForegroundColor White
-    Write-Host ''
-    Write-Host 'Commands:' -ForegroundColor Yellow
-    Write-Host '  enable                              enable the firewall (all profiles, on startup)'
-    Write-Host '  disable                             disable the firewall'
-    Write-Host '  reload                              re-apply and verify the firewall state'
-    Write-Host '  reset                               delete all UFW rules, reset defaults, disable'
-    Write-Host '  default allow|deny|reject incoming|outgoing'
-    Write-Host '  logging on|off|low|medium|high|full'
-    Write-Host '  allow|deny|reject <rule>            add a rule'
-    Write-Host '  delete <number>                     delete rule by number'
-    Write-Host '  delete allow|deny|reject <rule>     delete rule by definition'
-    Write-Host '  status [numbered] [verbose]         show status and rules'
-    Write-Host '  show added|listening|raw            show rules or listening ports'
-    Write-Host '  app list|info|update|default        not supported (see note below)'
-    Write-Host '  version | --version                 show version'
-    Write-Host ''
-    Write-Host 'Rule syntax:' -ForegroundColor Yellow
-    Write-Host '  [in|out] [on IFACE] [proto tcp|udp|icmp|icmpv6|ah|esp|gre]'
-    Write-Host '  [from SRC [port P]] [to DST [port P]] [program "PATH"] [comment "TEXT"]'
-    Write-Host '  <port>[,<port>...][/tcp|/udp]   <service>[/tcp|/udp]   P may be N, N-M or N:M'
-    Write-Host ''
-    Write-Host 'Examples:' -ForegroundColor Yellow
-    Write-Host '  ufw allow 80/tcp'
-    Write-Host '  ufw allow 80,443/tcp'
-    Write-Host '  ufw allow 7000:7010/udp'
-    Write-Host '  ufw allow ssh'
-    Write-Host '  ufw allow in on Ethernet proto tcp from 192.168.1.0/24 to any port 3389'
-    Write-Host '  ufw allow out to 10.0.0.5 port 443 proto tcp'
-    Write-Host '  ufw deny from 10.0.0.5'
-    Write-Host '  ufw allow program "C:\Apps\game.exe" comment "game server"'
-    Write-Host '  ufw status numbered'
-    Write-Host '  ufw delete 2'
-    Write-Host ''
-    Write-Host 'Not supported on Windows: insert, route, limit, app profiles, routed policy.' -ForegroundColor DarkGray
-    Write-Host 'Windows Firewall evaluates block rules before allow rules (ufw is first-match).' -ForegroundColor DarkGray
+    Write-UfwLine "UFW for Windows $script:UfwVersion" 'info'
+    Write-UfwLine ''
+    Write-UfwLine "$(Get-UfwText 'help.usage'): ufw [options] <command> [arguments]"
+    Write-UfwLine ''
+    Write-UfwLine (Get-UfwText 'help.firewall')
+    Write-UfwHelpRows @(
+        @('status [numbered] [verbose]', 'help.status'),
+        @('enable | disable | reload', 'help.enable'),
+        @('allow|deny|reject <rule>', 'help.add'),
+        @('delete <number|port>', 'help.deleteNumber'),
+        @('delete allow|deny|reject <rule>', 'help.deleteRule'),
+        @('default allow|deny incoming|outgoing', 'help.default'),
+        @('logging on|off|low|medium|high|full', 'help.logging'),
+        @('show added|listening|raw', 'help.show'),
+        @('reset', 'help.reset'))
+    Write-UfwLine ''
+    Write-UfwLine (Get-UfwText 'help.tool')
+    Write-UfwHelpRows @(
+        @('backup [file]', 'help.backup'),
+        @('restore <file> [--replace]', 'help.restore'),
+        @('update [--check]', 'help.update'),
+        @('config [list|get|set]', 'help.config'),
+        @('completion install|uninstall|status', 'help.completion'),
+        @('version | --version', 'help.version'))
+    Write-UfwLine ''
+    Write-UfwLine (Get-UfwText 'help.options')
+    Write-UfwHelpRows @(
+        @('--dry-run', 'help.dryRun'),
+        @('--force', 'help.force'),
+        @('--json', 'help.json'),
+        @('--no-color, --ascii', 'help.noColor'),
+        @('--lang en|de', 'help.lang'))
+    Write-UfwLine ''
+    Write-UfwLine (Get-UfwText 'help.syntax')
+    Write-UfwLine '  [in|out] [on IFACE] [proto tcp|udp|icmp|icmpv6|ah|esp|gre]'
+    Write-UfwLine '  [from SRC [port P]] [to DST [port P]] [program "PATH"] [comment "TEXT"]'
+    Write-UfwLine '  <port>[,<port>...][/tcp|/udp]   <service>[/tcp|/udp]   P = N, N-M, N:M'
+    Write-UfwLine ''
+    Write-UfwLine (Get-UfwText 'help.examples')
+    Write-UfwLine '  ufw allow 80,443/tcp'
+    Write-UfwLine '  ufw allow ssh'
+    Write-UfwLine '  ufw allow in on Ethernet proto tcp from 192.168.1.0/24 to any port 3389'
+    Write-UfwLine '  ufw allow out to 10.0.0.5 port 443 proto tcp'
+    Write-UfwLine '  ufw deny from 10.0.0.5'
+    Write-UfwLine '  ufw allow program "C:\Apps\game.exe" comment "game server"'
+    Write-UfwLine '  ufw status numbered'
+    Write-UfwLine ''
+    Write-UfwLine (Get-UfwText 'help.unsupported') 'muted'
+    Write-UfwLine (Get-UfwText 'help.order') 'muted'
 }
 
 #endregion
 
 function Invoke-UfwCommand([string]$Command, [string[]]$Arguments) {
+    if ($script:Json -and $script:JsonCommands -notcontains $Command) { throw (New-UfwError 'err.jsonUnsupported' $Command) }
     switch ($Command) {
         'enable'  { Assert-UfwAccess -Write; return (Invoke-UfwEnable) }
         'disable' { Assert-UfwAccess -Write; return (Invoke-UfwDisable) }
         'reload'  {
             Assert-UfwAccess -Write
-            if (-not $script:DryRun) { Write-Host 'Firewall reloaded.' -ForegroundColor Green }
+            if (-not $script:DryRun) { Write-UfwLine (Get-UfwText 'reload.done') 'ok' }
             return 0
         }
         'reset'   { Assert-UfwAccess -Write; return (Invoke-UfwReset) }
@@ -1039,9 +1201,9 @@ function Invoke-UfwCommand([string]$Command, [string[]]$Arguments) {
         'allow'   { Assert-UfwAccess -Write; return (Invoke-UfwRuleAdd 'allow' $Arguments) }
         'deny'    { Assert-UfwAccess -Write; return (Invoke-UfwRuleAdd 'deny' $Arguments) }
         'reject'  { Assert-UfwAccess -Write; return (Invoke-UfwRuleAdd 'reject' $Arguments) }
-        'limit'   { throw 'limit is not supported: Windows Firewall has no rate limiting. Use allow/deny rules instead.' }
-        'insert'  { throw "insert is not supported: Windows Firewall rules have no order." }
-        'route'   { throw 'route rules are not supported on Windows (forwarding is not managed by UFW).' }
+        'limit'   { throw (New-UfwError 'err.limit') }
+        'insert'  { throw (New-UfwError 'err.insert') }
+        'route'   { throw (New-UfwError 'err.route') }
         'delete'  { Assert-UfwAccess -Write; return (Invoke-UfwDelete $Arguments) }
         'status'  {
             Assert-UfwAccess
@@ -1051,14 +1213,18 @@ function Invoke-UfwCommand([string]$Command, [string[]]$Arguments) {
         }
         'show'    { Assert-UfwAccess; return (Invoke-UfwShow $Arguments) }
         'app'     { Assert-UfwAccess; return (Invoke-UfwAppCommand) }
-        { $_ -in @('version', '--version', '-v') } {
-            Write-Host "ufw (UFW for Windows Server) $script:UfwVersion" -ForegroundColor Cyan
-            Write-Host 'Backend: Windows Defender Firewall (NetSecurity cmdlets)' -ForegroundColor DarkGray
-            return 0
+        'backup'  { Assert-UfwAccess; return (Invoke-UfwBackup $Arguments) }
+        'restore' {
+            if ($script:DryRun) { Assert-UfwAccess } else { Assert-UfwAccess -Write }
+            return (Invoke-UfwRestore $Arguments)
         }
+        'update'     { Assert-UfwAccess; return (Invoke-UfwUpdate $Arguments) }
+        'config'     { return (Invoke-UfwConfig $Arguments) }
+        'completion' { return (Invoke-UfwCompletion $Arguments) }
+        { $_ -in @('version', '--version', '-v') } { Show-UfwVersion; return 0 }
         { $_ -in @('help', '--help', '-h') } { Show-UfwHelp; return 0 }
         default {
-            Write-Host "ERROR: Unknown command '$Command'." -ForegroundColor Red
+            Write-UfwLine "ERROR: $(Get-UfwText 'err.unknownCommand' $Command)" 'err'
             Show-UfwHelp
             return 1
         }
@@ -1070,27 +1236,64 @@ function Invoke-UfwMain {
 
     $script:DryRun = $false
     $script:Force = $false
+    $script:Json = $false
+    $script:Warnings.Clear()
+    $noColor = $false
+    $ascii = $false
+    $lang = ''
     $tokens = New-Object System.Collections.Generic.List[string]
-    foreach ($a in @($Argv)) {
-        switch ($a.ToLowerInvariant()) {
-            '--dry-run' { $script:DryRun = $true }
-            '--force'   { $script:Force = $true }
-            default     { $tokens.Add([string]$a) }
+    $argList = @($Argv)
+    for ($i = 0; $i -lt $argList.Count; $i++) {
+        $a = [string]$argList[$i]
+        switch -regex ($a) {
+            '^--dry-run$'  { $script:DryRun = $true; break }
+            '^--force$'    { $script:Force = $true; break }
+            '^--json$'     { $script:Json = $true; break }
+            '^--no-color$' { $noColor = $true; break }
+            '^--ascii$'    { $ascii = $true; break }
+            '^--lang=(.+)$' { $lang = $a.Substring(7); break }
+            '^--lang$'     { if ($i + 1 -lt $argList.Count) { $lang = [string]$argList[++$i] }; break }
+            default        { $tokens.Add($a) }
         }
     }
 
-    if ($tokens.Count -eq 0) { Show-UfwHelp; return 0 }
+    if ($tokens.Count -gt 0 -and $tokens[0] -eq '__refresh-update-cache') { Update-UfwCache; return 0 }
+    if ($tokens.Count -gt 0 -and $tokens[0] -eq '__secure-state') {
+        $script:InstallInfo = Get-UfwInstallInfo
+        if (Initialize-UfwStateDir) { return 0 }
+        return 1
+    }
 
-    $command = $tokens[0].ToLowerInvariant()
+    if ($script:Json) { $lang = 'en' }
+    elseif (-not $lang) { $lang = if ($env:UFW_LANG) { $env:UFW_LANG } else { (Get-UfwSettings).language } }
+    Set-UfwLanguage $lang
+    Initialize-UfwConsole $noColor $ascii
+
+    $command = if ($tokens.Count -gt 0) { $tokens[0].ToLowerInvariant() } else { '' }
     $rest = if ($tokens.Count -gt 1) { [string[]]$tokens.GetRange(1, $tokens.Count - 1).ToArray() } else { [string[]]@() }
     $line = "ufw $($tokens -join ' ')"
 
     try {
+        if (-not $command) {
+            if ($script:Json) { throw (New-UfwError 'err.jsonUnsupported' 'help') }
+            Show-UfwHelp
+            return 0
+        }
         $script:InstallInfo = Get-UfwInstallInfo
-        return (Invoke-UfwCommand -Command $command -Arguments $rest)
+        $code = Invoke-UfwCommand -Command $command -Arguments $rest
+        if ($code -eq 0 -and $command -notin @('update', 'completion', 'config')) { Invoke-UfwAutoCheck }
+        return $code
     } catch {
-        Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
-        if ($script:WriteCommands -contains $command) { Write-UfwAudit $line "FAILED: $($_.Exception.Message)" }
+        $message = $_.Exception.Message
+        if ($script:Json) {
+            $errorCode = [string]$_.Exception.Data['UfwCode']
+            if (-not $errorCode) { $errorCode = 'internal' }
+            $name = if ($command) { $command } else { 'help' }
+            Write-UfwJson $name $null ([ordered]@{ code = $errorCode; message = $message })
+        } else {
+            Write-UfwLine "ERROR: $message" 'err'
+        }
+        if ($script:WriteCommands -contains $command) { Write-UfwAudit $line "FAILED: $message" }
         return 1
     }
 }
